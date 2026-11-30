@@ -1,85 +1,15 @@
-//! The SQLite state store. This is the only code in the project that talks
-//! to the database.
-//!
-//! Methods take the current time as a parameter instead of reading the clock
-//! themselves, so tests can use fixed timestamps.
-
-use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+//! Node records.
 
 use common::{Node, NodeStatus, RegisterNodeRequest, Resources, Timestamp};
-use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS nodes (
-    name                   TEXT PRIMARY KEY,
-    address                TEXT NOT NULL,
-    capacity_cpu_millis    INTEGER NOT NULL,
-    capacity_memory_mb     INTEGER NOT NULL,
-    allocatable_cpu_millis INTEGER NOT NULL,
-    allocatable_memory_mb  INTEGER NOT NULL,
-    status                 TEXT NOT NULL,     -- 'Ready' | 'NotReady'
-    last_heartbeat         INTEGER NOT NULL   -- Unix ms
-);
-
--- Read by node registration to work out how much of a node is already in use.
--- The pod endpoints are not implemented yet.
-CREATE TABLE IF NOT EXISTS pods (
-    id           TEXT PRIMARY KEY,
-    deployment   TEXT,
-    image        TEXT NOT NULL,
-    cpu_millis   INTEGER NOT NULL,
-    memory_mb    INTEGER NOT NULL,
-    ports        TEXT NOT NULL,               -- JSON array
-    env          TEXT NOT NULL,               -- JSON object
-    node         TEXT,                        -- NULL = not scheduled
-    phase        TEXT NOT NULL,               -- 'Pending' | 'Running' | 'Failed' | 'Terminating'
-    container_id TEXT,
-    message      TEXT,
-    created_at   INTEGER NOT NULL             -- Unix ms
-);
-";
+use super::{conversion_error, Store};
 
 /// Columns in the order `node_from_row` expects.
 const SELECT_NODE: &str = "SELECT name, address, capacity_cpu_millis, capacity_memory_mb,
     allocatable_cpu_millis, allocatable_memory_mb, status, last_heartbeat FROM nodes";
 
-pub struct Store {
-    // rusqlite connections can't be shared between threads, so requests take
-    // turns through this lock.
-    conn: Mutex<Connection>,
-}
-
 impl Store {
-    /// Opens (or creates) the database file at `path`.
-    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Store> {
-        Store::init(Connection::open(path)?)
-    }
-
-    /// A fresh, empty database that lives only in memory (for tests).
-    pub fn open_in_memory() -> rusqlite::Result<Store> {
-        Store::init(Connection::open_in_memory()?)
-    }
-
-    fn init(conn: Connection) -> rusqlite::Result<Store> {
-        conn.execute_batch(SCHEMA)?;
-        Ok(Store {
-            conn: Mutex::new(conn),
-        })
-    }
-
-    fn conn(&self) -> MutexGuard<'_, Connection> {
-        // The lock is "poisoned" if a thread panicked while holding it. The
-        // connection itself is still usable (SQLite rolls back unfinished
-        // transactions), so keep going instead of failing every later request.
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    // -----------------------------------------------------------------------
-    // Nodes
-    // -----------------------------------------------------------------------
-
     /// Inserts the node, or updates it if the name already exists.
     ///
     /// Either way the node becomes `Ready` with `last_heartbeat = now`, and
@@ -173,7 +103,7 @@ impl Store {
 }
 
 /// Looks up one node using a connection the caller has already locked.
-fn find_node(conn: &Connection, name: &str) -> rusqlite::Result<Option<Node>> {
+pub(super) fn find_node(conn: &Connection, name: &str) -> rusqlite::Result<Option<Node>> {
     conn.query_row(
         &format!("{SELECT_NODE} WHERE name = ?1"),
         [name],
@@ -232,10 +162,10 @@ fn node_status_from_row(row: &Row) -> rusqlite::Result<NodeStatus> {
     match text.as_str() {
         "Ready" => Ok(NodeStatus::Ready),
         "NotReady" => Ok(NodeStatus::NotReady),
-        other => Err(rusqlite::Error::FromSqlConversionFailure(
-            row.as_ref().column_index("status")?,
-            Type::Text,
-            format!("unknown node status '{other}'").into(),
+        other => Err(conversion_error(
+            row,
+            "status",
+            format!("unknown node status '{other}'"),
         )),
     }
 }

@@ -1,0 +1,92 @@
+//! The SQLite state store. This is the only code in the project that talks
+//! to the database.
+//!
+//! - `mod.rs` (this file): opening the database, the schema, shared helpers.
+//! - `nodes.rs`: node records.
+//!
+//! Methods take the current time as a parameter instead of reading the clock
+//! themselves, so tests can use fixed timestamps.
+
+mod nodes;
+
+use std::error::Error;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use rusqlite::types::Type;
+use rusqlite::{Connection, Row};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS nodes (
+    name                   TEXT PRIMARY KEY,
+    address                TEXT NOT NULL,
+    capacity_cpu_millis    INTEGER NOT NULL,
+    capacity_memory_mb     INTEGER NOT NULL,
+    allocatable_cpu_millis INTEGER NOT NULL,
+    allocatable_memory_mb  INTEGER NOT NULL,
+    status                 TEXT NOT NULL,     -- 'Ready' | 'NotReady'
+    last_heartbeat         INTEGER NOT NULL   -- Unix ms
+);
+
+-- Read by node registration to work out how much of a node is already in use.
+-- The pod endpoints are not implemented yet.
+CREATE TABLE IF NOT EXISTS pods (
+    id           TEXT PRIMARY KEY,
+    deployment   TEXT,
+    image        TEXT NOT NULL,
+    cpu_millis   INTEGER NOT NULL,
+    memory_mb    INTEGER NOT NULL,
+    ports        TEXT NOT NULL,               -- JSON array
+    env          TEXT NOT NULL,               -- JSON object
+    node         TEXT,                        -- NULL = not scheduled
+    phase        TEXT NOT NULL,               -- 'Pending' | 'Running' | 'Failed' | 'Terminating'
+    container_id TEXT,
+    message      TEXT,
+    created_at   INTEGER NOT NULL             -- Unix ms
+);
+";
+
+pub struct Store {
+    // rusqlite connections can't be shared between threads, so requests take
+    // turns through this lock.
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    /// Opens (or creates) the database file at `path`.
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Store> {
+        Store::init(Connection::open(path)?)
+    }
+
+    /// A fresh, empty database that lives only in memory (for tests).
+    pub fn open_in_memory() -> rusqlite::Result<Store> {
+        Store::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Store> {
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        // The lock is "poisoned" if a thread panicked while holding it. The
+        // connection itself is still usable (SQLite rolls back unfinished
+        // transactions), so keep going instead of failing every later request.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The error for a value in `column` that can't be turned into its Rust
+/// type (e.g. an unknown status string).
+fn conversion_error(
+    row: &Row,
+    column: &str,
+    cause: impl Into<Box<dyn Error + Send + Sync>>,
+) -> rusqlite::Error {
+    match row.as_ref().column_index(column) {
+        Ok(index) => rusqlite::Error::FromSqlConversionFailure(index, Type::Text, cause.into()),
+        Err(err) => err,
+    }
+}

@@ -3,91 +3,17 @@
 //! Each test builds the real router on an in-memory database and sends HTTP
 //! requests to it directly (no network socket needed).
 
+mod support;
+
 use std::time::Duration;
 
 use apiserver::now_millis;
-use apiserver::store::Store;
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use axum::Router;
-use common::{
-    ErrorResponse, HeartbeatRequest, Node, NodeStatus, NodeStatusUpdate, RegisterNodeRequest,
-    Resources,
+use common::{HeartbeatRequest, Node, NodeStatus, Resources};
+use support::{
+    app, assert_error, get_node, json, parse, register, register_request, send, set_node_status,
 };
-use http_body_util::BodyExt;
-use serde::de::DeserializeOwned;
-use serde::Serialize;
-use tower::ServiceExt;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn app() -> Router {
-    apiserver::router(Store::open_in_memory().expect("in-memory database"))
-}
-
-/// Sends one request and returns the status code and raw body.
-async fn send(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    body: Option<String>,
-) -> (StatusCode, Vec<u8>) {
-    let builder = Request::builder().method(method).uri(uri);
-    let request = match body {
-        Some(json) => builder
-            .header("content-type", "application/json")
-            .body(Body::from(json)),
-        None => builder.body(Body::empty()),
-    }
-    .expect("valid request");
-
-    let response = app.clone().oneshot(request).await.expect("response");
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("body")
-        .to_bytes();
-    (status, bytes.to_vec())
-}
-
-fn json<T: Serialize>(value: &T) -> Option<String> {
-    Some(serde_json::to_string(value).expect("serializable"))
-}
-
-fn parse<T: DeserializeOwned>(body: &[u8]) -> T {
-    serde_json::from_slice(body)
-        .unwrap_or_else(|err| panic!("bad JSON body ({err}): {}", String::from_utf8_lossy(body)))
-}
-
-fn register_request(name: &str, address: &str, cpu: u32, mem: u32) -> RegisterNodeRequest {
-    RegisterNodeRequest {
-        name: name.into(),
-        address: address.into(),
-        capacity: Resources::new(cpu, mem),
-    }
-}
-
-async fn register(app: &Router, name: &str) -> Node {
-    let request = register_request(name, "10.0.0.11:10250", 2000, 2048);
-    let (status, body) = send(app, Method::POST, "/nodes", json(&request)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    parse(&body)
-}
-
-async fn get_node(app: &Router, name: &str) -> Node {
-    let (status, body) = send(app, Method::GET, &format!("/nodes/{name}"), None).await;
-    assert_eq!(status, StatusCode::OK);
-    parse(&body)
-}
-
-async fn set_status(app: &Router, name: &str, status: NodeStatus) -> (StatusCode, Vec<u8>) {
-    let uri = format!("/nodes/{name}/status");
-    send(app, Method::PUT, &uri, json(&NodeStatusUpdate { status })).await
-}
 
 async fn heartbeat(app: &Router, name: &str) -> (StatusCode, Vec<u8>) {
     let uri = format!("/nodes/{name}/heartbeat");
@@ -95,14 +21,6 @@ async fn heartbeat(app: &Router, name: &str) -> (StatusCode, Vec<u8>) {
         used: Resources::new(340, 610),
     };
     send(app, Method::POST, &uri, json(&request)).await
-}
-
-/// Checks the status code and that the body is an `ErrorResponse`.
-fn assert_error(response: (StatusCode, Vec<u8>), expected: StatusCode) {
-    let (status, body) = response;
-    assert_eq!(status, expected);
-    let error: ErrorResponse = parse(&body);
-    assert!(!error.error.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -134,7 +52,7 @@ async fn register_creates_ready_node() {
 async fn reregister_updates_existing_node() {
     let app = app();
     let first = register(&app, "worker-1").await;
-    let (status, _) = set_status(&app, "worker-1", NodeStatus::NotReady).await;
+    let (status, _) = set_node_status(&app, "worker-1", NodeStatus::NotReady).await;
     assert_eq!(status, StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(5)).await;
 
@@ -202,7 +120,7 @@ async fn heartbeat_updates_last_heartbeat() {
 async fn heartbeat_makes_not_ready_node_ready() {
     let app = app();
     register(&app, "worker-1").await;
-    set_status(&app, "worker-1", NodeStatus::NotReady).await;
+    set_node_status(&app, "worker-1", NodeStatus::NotReady).await;
 
     let (status, _) = heartbeat(&app, "worker-1").await;
 
@@ -278,7 +196,7 @@ async fn update_status_marks_node_not_ready() {
     let app = app();
     let registered = register(&app, "worker-1").await;
 
-    let (status, body) = set_status(&app, "worker-1", NodeStatus::NotReady).await;
+    let (status, body) = set_node_status(&app, "worker-1", NodeStatus::NotReady).await;
 
     assert_eq!(status, StatusCode::OK);
     let node: Node = parse(&body);
@@ -297,7 +215,7 @@ async fn update_status_marks_node_not_ready() {
 #[tokio::test]
 async fn update_status_for_unknown_node_is_404() {
     let app = app();
-    let response = set_status(&app, "ghost", NodeStatus::NotReady).await;
+    let response = set_node_status(&app, "ghost", NodeStatus::NotReady).await;
     assert_error(response, StatusCode::NOT_FOUND);
 }
 
