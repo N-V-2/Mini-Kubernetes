@@ -8,12 +8,11 @@ use common::{
     CreatePodRequest, NodeStatus, Pod, PodPhase, PodSpec, PodStatusUpdate, Resources, Timestamp,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
-use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::nodes::{find_node, refresh_allocatable};
-use super::{conversion_error, Store, StoreError};
+use super::{conversion_error, json_column, to_json, Store, StoreError};
 
 /// Columns in the order `pod_from_row` expects.
 const SELECT_POD: &str = "SELECT id, deployment, image, cpu_millis, memory_mb, ports, env,
@@ -66,21 +65,7 @@ impl Store {
 
     /// Pods that match every filter given, oldest first.
     pub fn list_pods(&self, filter: &PodFilter) -> rusqlite::Result<Vec<Pod>> {
-        let conn = self.conn();
-        // Each condition is switched off when its parameter is NULL (filter
-        // not given), so one query covers every combination of filters.
-        let mut statement = conn.prepare(&format!(
-            "{SELECT_POD}
-             WHERE (?1 IS NULL OR node = ?1)
-               AND (?2 IS NULL OR (node IS NULL) = ?2)
-               AND (?3 IS NULL OR deployment = ?3)
-             ORDER BY created_at, id"
-        ))?;
-        let pods = statement.query_map(
-            params![filter.node, filter.unscheduled, filter.deployment],
-            pod_from_row,
-        )?;
-        pods.collect()
+        query_pods(&self.conn(), filter)
     }
 
     /// Binds a pod to a node and reserves the pod's resources there
@@ -218,30 +203,38 @@ impl Store {
         let tx = conn.transaction()?;
 
         let pod = find_pod(&tx, id)?.ok_or_else(|| pod_not_found(id))?;
-        let remove_now = match &pod.node {
-            None => true,
-            Some(node_name) => {
-                let node_ready =
-                    find_node(&tx, node_name)?.is_some_and(|node| node.status == NodeStatus::Ready);
-                !node_ready || pod.phase == PodPhase::Failed
-            }
-        };
-
-        if remove_now {
-            tx.execute("DELETE FROM pods WHERE id = ?1", [id])?;
-        } else {
-            tx.execute(
-                "UPDATE pods SET phase = ?1 WHERE id = ?2",
-                params![phase_to_str(PodPhase::Terminating), id],
-            )?;
-        }
-        if let Some(node) = &pod.node {
-            refresh_allocatable(&tx, node)?;
-        }
+        delete_pod_in(&tx, &pod)?;
 
         tx.commit()?;
         Ok(())
     }
+}
+
+/// The rules of `Store::delete_pod`, using a connection (or transaction) the
+/// caller has already locked. Deleting a deployment uses this for each of its
+/// pods, so both deletes follow exactly the same rules.
+pub(super) fn delete_pod_in(conn: &Connection, pod: &Pod) -> rusqlite::Result<()> {
+    let remove_now = match &pod.node {
+        None => true,
+        Some(node_name) => {
+            let node_ready =
+                find_node(conn, node_name)?.is_some_and(|node| node.status == NodeStatus::Ready);
+            !node_ready || pod.phase == PodPhase::Failed
+        }
+    };
+
+    if remove_now {
+        conn.execute("DELETE FROM pods WHERE id = ?1", [&pod.id])?;
+    } else {
+        conn.execute(
+            "UPDATE pods SET phase = ?1 WHERE id = ?2",
+            params![phase_to_str(PodPhase::Terminating), pod.id],
+        )?;
+    }
+    if let Some(node) = &pod.node {
+        refresh_allocatable(conn, node)?;
+    }
+    Ok(())
 }
 
 fn pod_not_found(id: &str) -> StoreError {
@@ -252,6 +245,25 @@ fn pod_not_found(id: &str) -> StoreError {
 fn find_pod(conn: &Connection, id: &str) -> rusqlite::Result<Option<Pod>> {
     conn.query_row(&format!("{SELECT_POD} WHERE id = ?1"), [id], pod_from_row)
         .optional()
+}
+
+/// Pods that match every filter given, oldest first, using a connection the
+/// caller has already locked.
+pub(super) fn query_pods(conn: &Connection, filter: &PodFilter) -> rusqlite::Result<Vec<Pod>> {
+    // Each condition is switched off when its parameter is NULL (filter
+    // not given), so one query covers every combination of filters.
+    let mut statement = conn.prepare(&format!(
+        "{SELECT_POD}
+         WHERE (?1 IS NULL OR node = ?1)
+           AND (?2 IS NULL OR (node IS NULL) = ?2)
+           AND (?3 IS NULL OR deployment = ?3)
+         ORDER BY created_at, id"
+    ))?;
+    let pods = statement.query_map(
+        params![filter.node, filter.unscheduled, filter.deployment],
+        pod_from_row,
+    )?;
+    pods.collect()
 }
 
 /// A new id `<prefix>-<6 random hex digits>` that no pod is using yet.
@@ -297,15 +309,7 @@ fn pod_from_row(row: &Row) -> rusqlite::Result<Pod> {
     Ok(Pod {
         id: row.get("id")?,
         deployment: row.get("deployment")?,
-        spec: PodSpec {
-            image: row.get("image")?,
-            resources: Resources {
-                cpu_millis: row.get("cpu_millis")?,
-                memory_mb: row.get("memory_mb")?,
-            },
-            ports: json_column(row, "ports")?,
-            env: json_column(row, "env")?,
-        },
+        spec: spec_from_row(row)?,
         node: row.get("node")?,
         phase: phase_from_row(row)?,
         container_id: row.get("container_id")?,
@@ -314,14 +318,18 @@ fn pod_from_row(row: &Row) -> rusqlite::Result<Pod> {
     })
 }
 
-/// Ports and env are stored as JSON text.
-fn to_json<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
-    serde_json::to_string(value).map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
-}
-
-fn json_column<T: DeserializeOwned>(row: &Row, column: &str) -> rusqlite::Result<T> {
-    let text: String = row.get(column)?;
-    serde_json::from_str(&text).map_err(|err| conversion_error(row, column, err))
+/// Reads a `PodSpec` from the `image`, `cpu_millis`, `memory_mb`, `ports`
+/// and `env` columns. Pods and deployments store their spec the same way.
+pub(super) fn spec_from_row(row: &Row) -> rusqlite::Result<PodSpec> {
+    Ok(PodSpec {
+        image: row.get("image")?,
+        resources: Resources {
+            cpu_millis: row.get("cpu_millis")?,
+            memory_mb: row.get("memory_mb")?,
+        },
+        ports: json_column(row, "ports")?,
+        env: json_column(row, "env")?,
+    })
 }
 
 fn phase_to_str(phase: PodPhase) -> &'static str {

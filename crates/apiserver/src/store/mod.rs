@@ -19,6 +19,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS nodes (
@@ -108,4 +110,15 @@ fn conversion_error(
         Ok(index) => rusqlite::Error::FromSqlConversionFailure(index, Type::Text, cause.into()),
         Err(err) => err,
     }
+}
+
+/// Lists and maps (a pod's ports and env) are stored as JSON text.
+fn to_json<T: Serialize>(value: &T) -> rusqlite::Result<String> {
+    serde_json::to_string(value).map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
+}
+
+/// Reads a JSON text column written by `to_json`.
+fn json_column<T: DeserializeOwned>(row: &Row, column: &str) -> rusqlite::Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_str(&text).map_err(|err| conversion_error(row, column, err))
 }

@@ -4,11 +4,16 @@
 //! helpers, so unused ones are not an error here.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
 use apiserver::store::Store;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
-use common::{ErrorResponse, Node, NodeStatus, NodeStatusUpdate, RegisterNodeRequest, Resources};
+use common::{
+    BindingRequest, CreatePodRequest, ErrorResponse, Node, NodeStatus, NodeStatusUpdate, Pod,
+    PodPhase, PodSpec, PodStatusUpdate, RegisterNodeRequest, Resources,
+};
 use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -83,6 +88,73 @@ pub async fn set_node_status(
 ) -> (StatusCode, Vec<u8>) {
     let uri = format!("/nodes/{name}/status");
     send(app, Method::PUT, &uri, json(&NodeStatusUpdate { status })).await
+}
+
+/// Registers a node with the given capacity.
+pub async fn add_node(app: &Router, name: &str, cpu: u32, mem: u32) -> Node {
+    let request = register_request(name, "10.0.0.11:10250", cpu, mem);
+    let (status, body) = send(app, Method::POST, "/nodes", json(&request)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    parse(&body)
+}
+
+pub async fn allocatable(app: &Router, node: &str) -> Resources {
+    get_node(app, node).await.allocatable
+}
+
+// ---------------------------------------------------------------------------
+// Pods
+// ---------------------------------------------------------------------------
+
+pub fn create_request(deployment: Option<&str>, cpu: u32, mem: u32) -> CreatePodRequest {
+    CreatePodRequest {
+        deployment: deployment.map(String::from),
+        spec: PodSpec {
+            image: "nginx:1.27".into(),
+            resources: Resources::new(cpu, mem),
+            ports: vec![80],
+            env: BTreeMap::from([("MODE".to_string(), "test".to_string())]),
+        },
+    }
+}
+
+pub async fn create_pod(app: &Router, deployment: Option<&str>, cpu: u32, mem: u32) -> Pod {
+    let request = create_request(deployment, cpu, mem);
+    let (status, body) = send(app, Method::POST, "/pods", json(&request)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    parse(&body)
+}
+
+pub async fn bind(app: &Router, id: &str, node: &str) -> (StatusCode, Vec<u8>) {
+    let uri = format!("/pods/{id}/binding");
+    let request = BindingRequest { node: node.into() };
+    send(app, Method::PUT, &uri, json(&request)).await
+}
+
+/// A status report, as the kubelet would send it.
+pub async fn report(
+    app: &Router,
+    id: &str,
+    phase: PodPhase,
+    container_id: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
+    let uri = format!("/pods/{id}/status");
+    let update = PodStatusUpdate {
+        phase,
+        container_id: container_id.map(String::from),
+        message: None,
+    };
+    send(app, Method::PUT, &uri, json(&update)).await
+}
+
+/// `Some(pod)` if it exists, `None` if the server answers 404.
+pub async fn find_pod(app: &Router, id: &str) -> Option<Pod> {
+    let (status, body) = send(app, Method::GET, &format!("/pods/{id}"), None).await;
+    match status {
+        StatusCode::OK => Some(parse(&body)),
+        StatusCode::NOT_FOUND => None,
+        other => panic!("unexpected status {other}"),
+    }
 }
 
 /// Checks the status code and that the body is an `ErrorResponse`.
