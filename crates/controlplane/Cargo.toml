@@ -1,0 +1,12 @@
+[package]
+name = "controlplane"
+description = "Scheduler, controller manager and node failure detection"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "controlplane"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }

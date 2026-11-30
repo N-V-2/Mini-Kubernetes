@@ -1,0 +1,12 @@
+# Usage: mkctl apply -f examples/nginx.yaml
+kind: Deployment
+name: web
+replicas: 3
+image: nginx:1.27
+resources:
+  cpu_millis: 250   # 0.25 core
+  memory_mb: 128
+ports:
+  - 80
+env:
+  GREETING: hello

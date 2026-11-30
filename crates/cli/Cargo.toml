@@ -1,0 +1,12 @@
+[package]
+name = "cli"
+description = "Command-line tool: apply -f, get pods/nodes, scale, delete, logs"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mkctl"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }

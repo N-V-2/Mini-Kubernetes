@@ -1,0 +1,12 @@
+[package]
+name = "apiserver"
+description = "REST API server and SQLite cluster state store"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "apiserver"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }

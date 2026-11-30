@@ -1,0 +1,12 @@
+[package]
+name = "kubelet"
+description = "Worker node agent: heartbeats, pod sync and Docker container runtime"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kubelet"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }

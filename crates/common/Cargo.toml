@@ -1,0 +1,11 @@
+[package]
+name = "common"
+description = "Shared types and API contract for Mini-Kubernetes"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
