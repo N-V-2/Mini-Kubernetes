@@ -4,9 +4,30 @@ description = "REST API server and SQLite cluster state store"
 version.workspace = true
 edition.workspace = true
 
+# The library holds the router, state store and error type so integration
+# tests can build the app without starting a process. main.rs only parses
+# config and serves.
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "apiserver"
 path = "src/main.rs"
 
 [dependencies]
 common = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+tower = { workspace = true }
