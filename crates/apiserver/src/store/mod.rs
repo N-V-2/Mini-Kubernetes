@@ -4,10 +4,12 @@
 //! - `mod.rs` (this file): opening the database, the schema, shared helpers.
 //! - `nodes.rs`: node records.
 //! - `pods.rs`: pod records, binding and deletion.
+//! - `deployments.rs`: deployment records (desired state only).
 //!
 //! Methods take the current time as a parameter instead of reading the clock
 //! themselves, so tests can use fixed timestamps.
 
+mod deployments;
 mod nodes;
 mod pods;
 
@@ -47,6 +49,17 @@ CREATE TABLE IF NOT EXISTS pods (
     container_id TEXT,
     message      TEXT,
     created_at   INTEGER NOT NULL             -- Unix ms
+);
+
+-- The pod template is stored in the same columns as a pod's spec.
+CREATE TABLE IF NOT EXISTS deployments (
+    name       TEXT PRIMARY KEY,
+    replicas   INTEGER NOT NULL,
+    image      TEXT NOT NULL,
+    cpu_millis INTEGER NOT NULL,
+    memory_mb  INTEGER NOT NULL,
+    ports      TEXT NOT NULL,                 -- JSON array
+    env        TEXT NOT NULL                  -- JSON object
 );
 ";
 

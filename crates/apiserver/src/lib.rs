@@ -7,8 +7,10 @@
 //! - [`store`]: the only code that touches SQLite.
 //! - [`nodes`]: HTTP handlers for `/nodes`.
 //! - [`pods`]: HTTP handlers for `/pods`.
+//! - [`deployments`]: HTTP handlers for `/apply` and `/deployments`.
 //! - [`error`]: turns failures into `ErrorResponse` JSON.
 
+pub mod deployments;
 pub mod error;
 pub mod nodes;
 pub mod pods;
@@ -31,6 +33,7 @@ pub fn router(store: Store) -> Router {
     Router::new()
         .merge(nodes::routes())
         .merge(pods::routes())
+        .merge(deployments::routes())
         // Unknown paths and wrong methods still answer with ErrorResponse JSON.
         .fallback(|| async { ApiError::NotFound("no such endpoint".to_string()) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
