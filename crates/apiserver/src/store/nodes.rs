@@ -112,7 +112,28 @@ pub(super) fn find_node(conn: &Connection, name: &str) -> rusqlite::Result<Optio
     .optional()
 }
 
+/// Recalculates a node's `allocatable` as its capacity minus the resources
+/// in use by its pods.
+///
+/// Called (inside the same transaction) after every change to which pods are
+/// on a node or what phase they are in, so `allocatable` never drifts.
+pub(super) fn refresh_allocatable(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    let Some(node) = find_node(conn, name)? else {
+        return Ok(()); // The node is gone, so there is nothing to update.
+    };
+    let allocatable = node
+        .capacity
+        .saturating_sub(&resources_in_use_on(conn, name)?);
+    conn.execute(
+        "UPDATE nodes SET allocatable_cpu_millis = ?1, allocatable_memory_mb = ?2
+         WHERE name = ?3",
+        params![allocatable.cpu_millis, allocatable.memory_mb, name],
+    )?;
+    Ok(())
+}
+
 /// Total resources of the pods bound to `node` that still hold resources.
+/// This is the one place that decides which pods use a node's resources:
 ///
 /// - `Pending` and `Running` pods are (or will be) running there.
 /// - `Terminating` pods count until the kubelet confirms the container

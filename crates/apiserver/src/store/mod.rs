@@ -3,11 +3,15 @@
 //!
 //! - `mod.rs` (this file): opening the database, the schema, shared helpers.
 //! - `nodes.rs`: node records.
+//! - `pods.rs`: pod records, binding and deletion.
 //!
 //! Methods take the current time as a parameter instead of reading the clock
 //! themselves, so tests can use fixed timestamps.
 
 mod nodes;
+mod pods;
+
+pub use pods::PodFilter;
 
 use std::error::Error;
 use std::path::Path;
@@ -28,8 +32,6 @@ CREATE TABLE IF NOT EXISTS nodes (
     last_heartbeat         INTEGER NOT NULL   -- Unix ms
 );
 
--- Read by node registration to work out how much of a node is already in use.
--- The pod endpoints are not implemented yet.
 CREATE TABLE IF NOT EXISTS pods (
     id           TEXT PRIMARY KEY,
     deployment   TEXT,
@@ -75,6 +77,23 @@ impl Store {
         // connection itself is still usable (SQLite rolls back unfinished
         // transactions), so keep going instead of failing every later request.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Why a store operation that checks rules (e.g. binding) did not happen.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The object named in the request does not exist.
+    NotFound(String),
+    /// The request conflicts with the current state (e.g. the node is full).
+    Conflict(String),
+    /// The database itself failed.
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        StoreError::Db(err)
     }
 }
 
