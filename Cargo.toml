@@ -17,6 +17,8 @@ license = "MIT"
 # Entries that no crate uses yet are ignored by Cargo, so it's safe to list them here.
 [workspace.dependencies]
 common = { path = "crates/common" }
+# Used by the CLI's end-to-end tests to run a real API server in-process.
+apiserver = { path = "crates/apiserver" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -30,6 +32,9 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+# YAML parsing for `mkctl apply -f`. serde_yaml is deprecated; serde-saphyr is
+# maintained and pure Rust.
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 # Test-only helpers for calling an axum Router without opening a socket.
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
