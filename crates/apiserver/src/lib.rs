@@ -19,6 +19,8 @@ pub mod store;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::extract::State;
+use axum::routing::get;
 use axum::Router;
 use common::Timestamp;
 
@@ -31,6 +33,7 @@ pub type AppState = Arc<Store>;
 /// Builds the full HTTP application around a store.
 pub fn router(store: Store) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
         .merge(nodes::routes())
         .merge(pods::routes())
         .merge(deployments::routes())
@@ -38,6 +41,12 @@ pub fn router(store: Store) -> Router {
         .fallback(|| async { ApiError::NotFound("no such endpoint".to_string()) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .with_state(Arc::new(store))
+}
+
+/// `GET /healthz`: `200 "ok"` when the server is up and the database answers.
+async fn healthz(State(store): State<AppState>) -> Result<&'static str, ApiError> {
+    store.ping()?;
+    Ok("ok")
 }
 
 /// The current time as Unix milliseconds.
