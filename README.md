@@ -16,7 +16,7 @@ runs containers through Docker.
 | `crates/kubelet` | Worker agent, heartbeats, Docker runtime | Member 3 |
 | `docs/API.md` | The REST contract between components | Everyone |
 | `examples/` | Sample manifests for `mkctl apply -f` | |
-| `scripts/` | Cluster setup scripts (to be added) | |
+| `scripts/` | `smoke-test.sh` (see below); cluster setup scripts (to be added) | |
 
 ## Build and test
 
@@ -32,6 +32,47 @@ Run a component: `cargo run -p apiserver`, `cargo run -p cli -- --help`,
 
 To use a shared dependency in a crate, add it as
 `tokio = { workspace = true }` — versions live in the root `Cargo.toml`.
+
+## Using `mkctl`
+
+```bash
+cargo build -p cli                       # builds target/debug/mkctl
+export MKCTL_SERVER=http://127.0.0.1:6443  # default; or pass --server
+
+mkctl apply -f examples/nginx.yaml
+mkctl get nodes
+mkctl get pods
+mkctl get deployments
+mkctl get pods --deployment web
+mkctl scale deployment web --replicas 5
+mkctl delete pod <id>
+mkctl delete deployment web
+```
+
+## Smoke test (no teammates needed)
+
+`scripts/smoke-test.sh` checks the API server and `mkctl` end to end without
+the real scheduler, controller manager or kubelets: it pretends to be all of
+them with `curl`. It registers 3 nodes, applies `examples/nginx.yaml`,
+creates and binds the 3 pods, reports them `Running`, prints
+`mkctl get nodes/pods/deployments` and checks every node's `allocatable`.
+It exits non-zero on the first failure.
+
+Needs `curl` and `jq` (`brew install jq` / `apt install jq`). Use two
+terminals, from the repository root:
+
+```bash
+# Terminal 1: start the API server on port 6443 with a fresh, throwaway database
+cargo build -p apiserver -p cli
+MINIK8S_DB="$(mktemp -d)/smoke.db" target/debug/apiserver
+
+# Terminal 2: run the smoke test
+scripts/smoke-test.sh
+```
+
+The script needs an empty cluster. To run it again, stop the API server
+(Ctrl+C) and start it again with a new `MINIK8S_DB`. Set `MKCTL_SERVER` or
+`MKCTL` to use a different server URL or `mkctl` binary.
 
 ## How we work (branching)
 
