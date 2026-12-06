@@ -26,7 +26,7 @@ Status codes used: `200 OK`, `201 Created`, `204 No Content`,
 | Scheduler | `PUT /pods/{id}/binding` | `BindingRequest` → `200 Pod` |
 | Controller | `GET /deployments` | → `200 [Deployment]` |
 | Controller | `POST /pods` | `CreatePodRequest` → `201 Pod` |
-| Controller | `DELETE /pods/{id}` | → `204` |
+| Controller | `DELETE /pods/{id}` | → `204` (cleans up Failed pods and pods on NotReady nodes) |
 | Node monitor | `GET /nodes` | → `200 [Node]` |
 | Node monitor | `PUT /nodes/{name}/status` | `NodeStatusUpdate` → `200 Node` |
 | CLI | `POST /apply` | `Manifest` → `200 Deployment` |
@@ -71,8 +71,8 @@ Called by the node failure detector when `now - last_heartbeat > NODE_TIMEOUT_SE
 ```
 
 When a node goes `NotReady`, the **controller manager** (not the API server)
-marks its pods `Failed` and creates replacements, which the scheduler places
-on healthy nodes.
+deletes its pods with `DELETE /pods/{id}` and creates replacements, which the
+scheduler places on healthy nodes.
 
 ## Pods
 
@@ -111,10 +111,29 @@ the container has exited.
 ```
 
 ### `DELETE /pods/{id}`
-Sets `phase = Terminating`. The kubelet stops the container on its next sync
-and then reports back; the server removes the record and returns the pod's
-resources to the node's `allocatable` once the kubelet confirms (or
-immediately if the pod was never scheduled or its node is `NotReady`).
+Returns `204` (`404` if the pod does not exist).
+
+- **Removed immediately** (the record is deleted) when the pod is
+  unscheduled, **or** its node is `NotReady`, **or** its phase is `Failed`.
+  No kubelet needs to stop a container first.
+- **Otherwise** the pod's phase becomes `Terminating`. The kubelet stops the
+  container on its next sync and then reports back; the server removes the
+  record once the kubelet confirms. Deleting a `Terminating` pod again is
+  allowed (and removes it immediately if its node is now `NotReady`).
+
+Resources go back to the node's `allocatable` only if the pod still holds
+them, so no pod ever returns its resources twice:
+- A `Failed` pod already returned them when it was marked `Failed`, so
+  deleting it does not change `allocatable`.
+- An unscheduled pod never reserved any.
+- A `Terminating` pod keeps them until the kubelet confirms the stop (or
+  until it is removed because its node is `NotReady`).
+
+The controller manager uses this to clean up `Failed` pods and pods on
+`NotReady` nodes.
+
+Kubelets must stop any container that no longer appears in
+`GET /pods?node={name}`.
 
 ### `GET /pods/{id}/logs`
 The API server forwards the request to the kubelet at `node.address`
@@ -138,7 +157,8 @@ Creates the deployment, or updates it if the name exists. Body is a
 ```
 
 ### `DELETE /deployments/{name}`
-Deletes the deployment and marks all of its pods `Terminating`.
+Deletes the deployment and deletes each of its pods with the same rules as
+`DELETE /pods/{id}`.
 
 ## Control loops (who polls what)
 
