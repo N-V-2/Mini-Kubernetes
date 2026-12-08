@@ -7,12 +7,14 @@
 //! - [`store`]: the only code that touches SQLite.
 //! - [`nodes`]: HTTP handlers for `/nodes`.
 //! - [`pods`]: HTTP handlers for `/pods`.
+//! - [`logs`]: `GET /pods/{id}/logs`, proxied from the pod's kubelet.
 //! - [`deployments`]: HTTP handlers for `/apply` and `/deployments`.
 //! - [`watch`]: `GET /watch`, a live stream of every change.
 //! - [`error`]: turns failures into `ErrorResponse` JSON.
 
 pub mod deployments;
 pub mod error;
+pub mod logs;
 pub mod nodes;
 pub mod pods;
 pub mod store;
@@ -38,6 +40,7 @@ pub fn router(store: Store) -> Router {
         .route("/healthz", get(healthz))
         .merge(nodes::routes())
         .merge(pods::routes())
+        .merge(logs::routes())
         .merge(deployments::routes())
         .merge(watch::routes())
         // Unknown paths and wrong methods still answer with ErrorResponse JSON.

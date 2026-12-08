@@ -20,6 +20,8 @@ pub enum ApiError {
     Conflict(String),
     /// 405: the path exists but not with this HTTP method.
     MethodNotAllowed,
+    /// 502: another server we depend on (a kubelet) failed or is unreachable.
+    BadGateway(String),
     /// 500: something went wrong on our side (e.g. a database error).
     Internal(String),
 }
@@ -30,6 +32,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::BadGateway(message) => (StatusCode::BAD_GATEWAY, message),
             ApiError::MethodNotAllowed => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed".to_string(),

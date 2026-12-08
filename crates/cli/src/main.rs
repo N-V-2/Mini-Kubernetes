@@ -16,6 +16,7 @@
 //! mkctl get pods --watch
 //! mkctl scale deployment web --replicas 5
 //! mkctl delete pod web-1a2b3c
+//! mkctl logs web-1a2b3c --tail 20
 //! ```
 
 mod client;
@@ -65,6 +66,14 @@ enum Command {
     Delete {
         #[command(subcommand)]
         resource: DeleteResource,
+    },
+    /// Print a pod's container logs
+    Logs {
+        /// The pod id, e.g. web-1a2b3c
+        id: String,
+        /// Only the last N lines
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
     },
 }
 
@@ -155,6 +164,7 @@ fn run(cli: Cli) -> Result<String, CliError> {
             DeleteResource::Deployment { name } => commands::delete_deployment(&client, &name),
             DeleteResource::Pod { id } => commands::delete_pod(&client, &id),
         },
+        Command::Logs { id, tail } => commands::logs(&client, &id, tail),
     }
 }
 
@@ -215,6 +225,18 @@ mod tests {
         assert!(
             matches!(cli.command, Command::Apply { ref file } if file == &PathBuf::from("x.yaml"))
         );
+    }
+
+    #[test]
+    fn logs_takes_a_pod_id_and_optional_tail() {
+        let cli = Cli::try_parse_from(["mkctl", "logs", "web-1a", "--tail", "20"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Logs { ref id, tail: Some(20) } if id == "web-1a"
+        ));
+        let cli = Cli::try_parse_from(["mkctl", "logs", "web-1a"]).unwrap();
+        assert!(matches!(cli.command, Command::Logs { tail: None, .. }));
+        assert!(Cli::try_parse_from(["mkctl", "logs"]).is_err());
     }
 
     #[test]

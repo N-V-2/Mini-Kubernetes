@@ -48,6 +48,7 @@ mkctl get pods --watch                   # then one line per pod change (Ctrl-C 
 mkctl scale deployment web --replicas 5
 mkctl delete pod <id>
 mkctl delete deployment web
+mkctl logs <pod-id> --tail 20            # fetched from the kubelet on the pod's node
 ```
 
 Every change is also available as a server-sent events stream:
