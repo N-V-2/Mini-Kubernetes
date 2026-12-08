@@ -16,11 +16,13 @@
 //! - `MINIK8S_API`: API server address (default `http://127.0.0.1:6443`).
 //! - `RUST_LOG`: log filter (default `info`), e.g. `RUST_LOG=debug`.
 
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use common::{NodeStatus, Timestamp, DEFAULT_API_PORT};
 use controlplane::api::{ApiClient, BindOutcome};
+use controlplane::backoff::CrashBackoff;
 use controlplane::controller::{self, Action};
 use controlplane::{node_monitor, scheduler};
 use tokio::time::{interval, MissedTickBehavior};
@@ -43,10 +45,17 @@ async fn main() -> Result<()> {
     let api = ApiClient::new(&server)?;
     info!("controlplane using API server at {}", api.base_url());
 
+    // The controller's memory of recent crashes, kept between its ticks.
+    // Only the controller loop uses it; the Mutex just lets the loop's
+    // closure borrow it.
+    let backoff = Mutex::new(CrashBackoff::default());
+
     // The three loops run side by side; none of them ever returns.
     tokio::join!(
         run_every("scheduler", SCHEDULER_INTERVAL, || scheduler_tick(&api)),
-        run_every("controller", CONTROLLER_INTERVAL, || controller_tick(&api)),
+        run_every("controller", CONTROLLER_INTERVAL, || {
+            controller_tick(&api, &backoff)
+        }),
         run_every("node-monitor", NODE_MONITOR_INTERVAL, || {
             node_monitor_tick(&api)
         }),
@@ -98,13 +107,24 @@ async fn scheduler_tick(api: &ApiClient) -> Result<()> {
 }
 
 /// Controller manager: make each deployment's pod count match `replicas`,
-/// replacing pods that failed or whose node is gone.
-async fn controller_tick(api: &ApiClient) -> Result<()> {
+/// replacing pods that failed (with a growing delay if they keep failing)
+/// or whose node is gone.
+async fn controller_tick(api: &ApiClient, backoff: &Mutex<CrashBackoff>) -> Result<()> {
     let deployments = api.list_deployments().await?;
     let pods = api.list_pods().await?;
     let nodes = api.list_nodes().await?;
 
-    for action in controller::reconcile(&deployments, &pods, &nodes) {
+    // `reconcile` is not async, so the lock is released before any request
+    // below is awaited. (A poisoned lock only means an earlier tick panicked;
+    // the crash history is still usable.)
+    let actions = {
+        let mut backoff = backoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        controller::reconcile(&deployments, &pods, &nodes, &mut backoff, now_millis())
+    };
+
+    for action in actions {
         match action {
             Action::CreatePod { deployment, spec } => {
                 let pod = api.create_pod(&deployment, &spec).await?;
@@ -113,6 +133,17 @@ async fn controller_tick(api: &ApiClient) -> Result<()> {
             Action::DeletePod { id, reason } => {
                 api.delete_pod(&id).await?;
                 info!("controller: deleted {id} ({reason:?})");
+            }
+            Action::BackOff {
+                deployment,
+                crashed,
+                retry_in_ms,
+            } => {
+                info!(
+                    "controller: {deployment} keeps crashing; keeping {crashed} failed pod(s), \
+                     replacing in {}s",
+                    retry_in_ms.div_ceil(1000)
+                );
             }
         }
     }

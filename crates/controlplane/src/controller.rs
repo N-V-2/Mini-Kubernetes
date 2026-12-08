@@ -12,8 +12,13 @@
 //! The API server decides whether a delete removes the record right away
 //! (unscheduled, `Failed`, or node `NotReady`/unknown) or marks the pod
 //! `Terminating` so the kubelet can stop its container first.
+//!
+//! Crashed (`Failed`) pods are replaced with a growing delay when they keep
+//! crashing (see `backoff.rs`). While a deployment waits, its crashed pods
+//! are kept, so `mkctl get pods` shows them and `mkctl logs` still works.
 
-use common::{Deployment, Node, NodeStatus, Pod, PodPhase, PodSpec};
+use crate::backoff::CrashBackoff;
+use common::{Deployment, Node, NodeStatus, Pod, PodPhase, PodSpec, Timestamp};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +29,13 @@ pub enum Action {
     CreatePod { deployment: String, spec: PodSpec },
     /// `DELETE /pods/{id}`.
     DeletePod { id: String, reason: DeleteReason },
+    /// Nothing to send: `deployment` has `crashed` pods that keep failing,
+    /// so they are kept and replaced in `retry_in_ms` (only logged).
+    BackOff {
+        deployment: String,
+        crashed: usize,
+        retry_in_ms: u64,
+    },
 }
 
 /// Why a pod is being deleted (logged, and checked by the tests).
@@ -41,17 +53,30 @@ pub enum DeleteReason {
 
 /// Compares desired state (deployments) with actual state (pods, nodes) and
 /// returns the actions that bring them back in line.
-pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Vec<Action> {
+///
+/// `backoff` remembers each deployment's crashes between ticks: it is read to
+/// decide whether crashed pods may be replaced at `now`, and updated when
+/// they are.
+pub fn reconcile(
+    deployments: &[Deployment],
+    pods: &[Pod],
+    nodes: &[Node],
+    backoff: &mut CrashBackoff,
+    now: Timestamp,
+) -> Vec<Action> {
     let ready_nodes: HashSet<&str> = nodes
         .iter()
         .filter(|n| n.status == NodeStatus::Ready)
         .map(|n| n.name.as_str())
         .collect();
     let deployment_names: HashSet<&str> = deployments.iter().map(|d| d.name.as_str()).collect();
+    backoff.forget_old(&deployment_names, now);
 
     let mut actions = Vec::new();
     // Pods that count toward their deployment's replicas, grouped by owner.
     let mut healthy: HashMap<&str, Vec<&Pod>> = HashMap::new();
+    // Crashed pods, grouped by owner; handled per deployment below.
+    let mut crashed: HashMap<&str, Vec<&Pod>> = HashMap::new();
 
     for pod in pods {
         if pod.phase == PodPhase::Terminating {
@@ -73,6 +98,7 @@ pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Ve
             continue;
         };
         match lost_reason(pod, owner, &deployment_names, &ready_nodes) {
+            Some(DeleteReason::Failed) => crashed.entry(owner).or_default().push(pod),
             Some(reason) => actions.push(Action::DeletePod {
                 id: pod.id.clone(),
                 reason,
@@ -82,12 +108,39 @@ pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Ve
     }
 
     for deployment in deployments {
-        let mut current = healthy.remove(deployment.name.as_str()).unwrap_or_default();
+        let name = deployment.name.as_str();
+        let mut current = healthy.remove(name).unwrap_or_default();
         let desired = deployment.replicas as usize;
 
-        if current.len() < desired {
+        // Crashed pods: replace them now, or keep them while backing off.
+        // A kept pod still holds its replica's place, so no new pod is
+        // created for it yet.
+        let mut kept = 0;
+        let crashed_pods = crashed.remove(name).unwrap_or_default();
+        if !crashed_pods.is_empty() {
+            let wait = backoff.wait_ms(name, now);
+            if wait == 0 {
+                for pod in &crashed_pods {
+                    actions.push(Action::DeletePod {
+                        id: pod.id.clone(),
+                        reason: DeleteReason::Failed,
+                    });
+                }
+                // All of this tick's crashes count as one replacement.
+                backoff.record_restart(name, now);
+            } else {
+                kept = crashed_pods.len();
+                actions.push(Action::BackOff {
+                    deployment: name.to_string(),
+                    crashed: kept,
+                    retry_in_ms: wait,
+                });
+            }
+        }
+
+        if current.len() + kept < desired {
             // Too few: create the missing pods. The scheduler places them.
-            for _ in current.len()..desired {
+            for _ in current.len() + kept..desired {
                 actions.push(Action::CreatePod {
                     deployment: deployment.name.clone(),
                     spec: deployment.template.clone(),
@@ -185,9 +238,34 @@ mod tests {
         ]
     }
 
+    /// `reconcile` with no crash history, at time 0.
+    fn fresh(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Vec<Action> {
+        reconcile(deployments, pods, nodes, &mut CrashBackoff::default(), 0)
+    }
+
+    fn crashed_on(id: &str, deployment: &str, node: &str) -> Pod {
+        let mut p = running_on(id, deployment, node, 1);
+        p.phase = PodPhase::Failed;
+        p
+    }
+
+    fn backoffs(actions: &[Action]) -> Vec<(&str, usize, u64)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::BackOff {
+                    deployment,
+                    crashed,
+                    retry_in_ms,
+                } => Some((deployment.as_str(), *crashed, *retry_in_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn new_deployment_creates_all_replicas() {
-        let actions = reconcile(&[deployment("web", 3)], &[], &three_nodes());
+        let actions = fresh(&[deployment("web", 3)], &[], &three_nodes());
         assert_eq!(creates(&actions), 3);
         assert!(deletes(&actions).is_empty());
         assert_eq!(
@@ -205,19 +283,19 @@ mod tests {
             running_on("web-1", "web", "worker-1", 1),
             running_on("web-2", "web", "worker-2", 2),
         ];
-        assert!(reconcile(&[deployment("web", 2)], &pods, &three_nodes()).is_empty());
+        assert!(fresh(&[deployment("web", 2)], &pods, &three_nodes()).is_empty());
     }
 
     #[test]
     fn pending_pods_count_toward_replicas() {
         let pods = vec![pod("web-1", Some("web"), 250, 128)];
-        assert!(reconcile(&[deployment("web", 1)], &pods, &three_nodes()).is_empty());
+        assert!(fresh(&[deployment("web", 1)], &pods, &three_nodes()).is_empty());
     }
 
     #[test]
     fn scale_up_creates_the_difference() {
         let pods = vec![running_on("web-1", "web", "worker-1", 1)];
-        let actions = reconcile(&[deployment("web", 4)], &pods, &three_nodes());
+        let actions = fresh(&[deployment("web", 4)], &pods, &three_nodes());
         assert_eq!(creates(&actions), 3);
     }
 
@@ -228,7 +306,7 @@ mod tests {
             running_on("web-mid", "web", "worker-2", 200),
             running_on("web-new", "web", "worker-3", 300),
         ];
-        let actions = reconcile(&[deployment("web", 1)], &pods, &three_nodes());
+        let actions = fresh(&[deployment("web", 1)], &pods, &three_nodes());
         assert_eq!(
             deletes(&actions),
             vec![
@@ -245,7 +323,7 @@ mod tests {
             running_on("web-1", "web", "worker-1", 100),
             pod("web-2", Some("web"), 250, 128), // unscheduled
         ];
-        let actions = reconcile(&[deployment("web", 1)], &pods, &three_nodes());
+        let actions = fresh(&[deployment("web", 1)], &pods, &three_nodes());
         assert_eq!(deletes(&actions), vec![("web-2", DeleteReason::ScaleDown)]);
     }
 
@@ -254,7 +332,7 @@ mod tests {
         let mut crashed = running_on("web-1", "web", "worker-1", 1);
         crashed.phase = PodPhase::Failed;
         let pods = vec![crashed, running_on("web-2", "web", "worker-2", 2)];
-        let actions = reconcile(&[deployment("web", 2)], &pods, &three_nodes());
+        let actions = fresh(&[deployment("web", 2)], &pods, &three_nodes());
         assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::Failed)]);
         assert_eq!(creates(&actions), 1);
     }
@@ -268,7 +346,7 @@ mod tests {
             running_on("web-2", "web", "worker-2", 2),
             running_on("web-3", "web", "worker-3", 3),
         ];
-        let actions = reconcile(&[deployment("web", 3)], &pods, &nodes);
+        let actions = fresh(&[deployment("web", 3)], &pods, &nodes);
         assert_eq!(deletes(&actions), vec![("web-2", DeleteReason::NodeLost)]);
         assert_eq!(creates(&actions), 1);
     }
@@ -276,7 +354,7 @@ mod tests {
     #[test]
     fn pods_on_an_unregistered_node_are_replaced() {
         let pods = vec![running_on("web-1", "web", "worker-9", 1)];
-        let actions = reconcile(&[deployment("web", 1)], &pods, &three_nodes());
+        let actions = fresh(&[deployment("web", 1)], &pods, &three_nodes());
         assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::NodeLost)]);
         assert_eq!(creates(&actions), 1);
     }
@@ -284,7 +362,7 @@ mod tests {
     #[test]
     fn pods_of_a_deleted_deployment_are_removed() {
         let pods = vec![running_on("old-1", "old", "worker-1", 1)];
-        let actions = reconcile(&[], &pods, &three_nodes());
+        let actions = fresh(&[], &pods, &three_nodes());
         assert_eq!(deletes(&actions), vec![("old-1", DeleteReason::Orphaned)]);
     }
 
@@ -292,7 +370,7 @@ mod tests {
     fn terminating_pods_are_ignored_and_not_counted() {
         let mut leaving = running_on("web-1", "web", "worker-1", 1);
         leaving.phase = PodPhase::Terminating;
-        let actions = reconcile(&[deployment("web", 1)], &[leaving], &three_nodes());
+        let actions = fresh(&[deployment("web", 1)], &[leaving], &three_nodes());
         assert!(deletes(&actions).is_empty());
         assert_eq!(creates(&actions), 1);
     }
@@ -305,7 +383,7 @@ mod tests {
         nodes[0].status = NodeStatus::NotReady;
         let mut stuck = running_on("web-1", "web", "worker-1", 1);
         stuck.phase = PodPhase::Terminating;
-        let actions = reconcile(&[deployment("web", 1)], &[stuck], &nodes);
+        let actions = fresh(&[deployment("web", 1)], &[stuck], &nodes);
         assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::NodeLost)]);
         assert_eq!(creates(&actions), 1);
     }
@@ -314,7 +392,7 @@ mod tests {
     fn terminating_pod_on_an_unregistered_node_is_deleted_again() {
         let mut stuck = running_on("web-1", "web", "worker-9", 1);
         stuck.phase = PodPhase::Terminating;
-        let actions = reconcile(&[deployment("web", 0)], &[stuck], &three_nodes());
+        let actions = fresh(&[deployment("web", 0)], &[stuck], &three_nodes());
         assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::NodeLost)]);
     }
 
@@ -326,14 +404,14 @@ mod tests {
         nodes[2].status = NodeStatus::NotReady;
         let mut stuck = running_on("old-1", "old", "worker-3", 1);
         stuck.phase = PodPhase::Terminating;
-        let actions = reconcile(&[], &[stuck], &nodes);
+        let actions = fresh(&[], &[stuck], &nodes);
         assert_eq!(deletes(&actions), vec![("old-1", DeleteReason::NodeLost)]);
     }
 
     #[test]
     fn pods_without_a_deployment_are_left_alone() {
         let standalone = pod("debug-1", None, 250, 128);
-        assert!(reconcile(&[], &[standalone], &three_nodes()).is_empty());
+        assert!(fresh(&[], &[standalone], &three_nodes()).is_empty());
     }
 
     #[test]
@@ -343,12 +421,173 @@ mod tests {
             running_on("api-1", "api", "worker-2", 1),
             running_on("api-2", "api", "worker-3", 2),
         ];
-        let actions = reconcile(
+        let actions = fresh(
             &[deployment("web", 2), deployment("api", 1)],
             &pods,
             &three_nodes(),
         );
         assert_eq!(creates(&actions), 1);
         assert_eq!(deletes(&actions), vec![("api-2", DeleteReason::ScaleDown)]);
+    }
+
+    // --- Crash-loop backoff ------------------------------------------------
+
+    #[test]
+    fn first_crash_is_replaced_immediately() {
+        let mut backoff = CrashBackoff::default();
+        let pods = vec![
+            crashed_on("web-1", "web", "worker-1"),
+            running_on("web-2", "web", "worker-2", 2),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 2)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            0,
+        );
+        assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::Failed)]);
+        assert_eq!(creates(&actions), 1);
+        assert_eq!(backoff.restarts("web", 0), 1);
+    }
+
+    #[test]
+    fn repeated_crash_is_kept_and_not_replaced_until_the_wait_is_over() {
+        let mut backoff = CrashBackoff::default();
+        let nodes = three_nodes();
+        let web = [deployment("web", 1)];
+
+        // t=0: first crash, replaced at once.
+        let first = vec![crashed_on("web-1", "web", "worker-1")];
+        reconcile(&web, &first, &nodes, &mut backoff, 0);
+
+        // t=2s: the replacement crashed too, replaced at once (2nd replacement),
+        // which starts a 5 s wait.
+        let second = vec![crashed_on("web-2", "web", "worker-2")];
+        let actions = reconcile(&web, &second, &nodes, &mut backoff, 2_000);
+        assert_eq!(deletes(&actions), vec![("web-2", DeleteReason::Failed)]);
+
+        // t=4s: third crash, inside the wait: keep it, create nothing.
+        let third = vec![crashed_on("web-3", "web", "worker-3")];
+        let actions = reconcile(&web, &third, &nodes, &mut backoff, 4_000);
+        assert!(deletes(&actions).is_empty());
+        assert_eq!(creates(&actions), 0);
+        assert_eq!(backoffs(&actions), vec![("web", 1, 3_000)]);
+
+        // t=7s: wait over: delete and replace it; next wait is 10 s.
+        let actions = reconcile(&web, &third, &nodes, &mut backoff, 7_000);
+        assert_eq!(deletes(&actions), vec![("web-3", DeleteReason::Failed)]);
+        assert_eq!(creates(&actions), 1);
+        assert_eq!(backoff.wait_ms("web", 7_000), 10_000);
+    }
+
+    #[test]
+    fn all_replicas_crashing_together_count_as_one_replacement() {
+        let mut backoff = CrashBackoff::default();
+        let pods = vec![
+            crashed_on("web-1", "web", "worker-1"),
+            crashed_on("web-2", "web", "worker-2"),
+            crashed_on("web-3", "web", "worker-3"),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 3)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            0,
+        );
+        assert_eq!(deletes(&actions).len(), 3);
+        assert_eq!(creates(&actions), 3);
+        assert_eq!(backoff.restarts("web", 0), 1);
+    }
+
+    #[test]
+    fn scale_up_is_not_delayed_by_a_backoff() {
+        // web wants 3: one Running, one crashed pod kept during the wait.
+        // The kept pod holds one place, so only one new pod is created.
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0); // now waiting 5 s
+        let pods = vec![
+            running_on("web-1", "web", "worker-1", 1),
+            crashed_on("web-2", "web", "worker-2"),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 3)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            1_000,
+        );
+        assert!(deletes(&actions).is_empty());
+        assert_eq!(creates(&actions), 1);
+    }
+
+    #[test]
+    fn lost_node_replacement_is_not_delayed_by_a_backoff() {
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0); // waiting
+        let mut nodes = three_nodes();
+        nodes[0].status = NodeStatus::NotReady;
+        let pods = vec![running_on("web-1", "web", "worker-1", 1)];
+        let actions = reconcile(&[deployment("web", 1)], &pods, &nodes, &mut backoff, 1_000);
+        assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::NodeLost)]);
+        assert_eq!(creates(&actions), 1);
+    }
+
+    #[test]
+    fn crashed_pods_of_a_deleted_deployment_are_removed_right_away() {
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0); // waiting
+        let pods = vec![crashed_on("web-1", "web", "worker-1")];
+        let actions = reconcile(&[], &pods, &three_nodes(), &mut backoff, 1_000);
+        assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::Orphaned)]);
+        assert_eq!(backoff.restarts("web", 1_000), 0); // forgotten
+    }
+
+    #[test]
+    fn one_deployment_backing_off_does_not_delay_another() {
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0); // web waiting
+        let pods = vec![
+            crashed_on("web-1", "web", "worker-1"),
+            crashed_on("api-1", "api", "worker-2"),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 1), deployment("api", 1)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            1_000,
+        );
+        assert_eq!(deletes(&actions), vec![("api-1", DeleteReason::Failed)]);
+        assert_eq!(creates(&actions), 1);
+        assert_eq!(backoffs(&actions), vec![("web", 1, 4_000)]);
+    }
+
+    #[test]
+    fn scaling_down_while_backing_off_still_removes_extra_pods() {
+        // replicas 1, two Running and one crashed pod kept: one Running pod
+        // is extra and goes; the crashed pod waits for its backoff.
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0);
+        let pods = vec![
+            running_on("web-1", "web", "worker-1", 1),
+            running_on("web-2", "web", "worker-2", 2),
+            crashed_on("web-3", "web", "worker-3"),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 1)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            1_000,
+        );
+        assert_eq!(deletes(&actions), vec![("web-2", DeleteReason::ScaleDown)]);
+        assert_eq!(creates(&actions), 0);
     }
 }
