@@ -6,12 +6,14 @@
 
 use std::error::Error;
 use std::fmt;
+use std::io::{self, BufRead, BufReader, Lines};
 use std::time::Duration;
 
 use common::{Deployment, ErrorResponse, Manifest, Node, Pod, ScaleRequest};
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 
 /// How long to wait for the API server before giving up.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,6 +98,26 @@ impl ApiClient {
             request = request.query(&[("deployment", name)]);
         }
         self.call_json(request)
+    }
+
+    /// `GET /watch?kind=Pod`: every change to a pod from now on. Iterating
+    /// waits for the next change; it ends if the server closes the stream.
+    pub fn watch_pods(&self) -> Result<PodWatch, ClientError> {
+        let mut url = self.url(&["watch"]);
+        url.query_pairs_mut().append_pair("kind", "Pod");
+
+        // A watch stays open as long as the user wants, so it can't use the
+        // normal client, which gives up after REQUEST_TIMEOUT.
+        let http = Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
+            .timeout(None)
+            .build()
+            .map_err(|err| ClientError::Other(format!("cannot create HTTP client: {err}")))?;
+
+        let response = self.call(http.get(url))?;
+        Ok(PodWatch {
+            lines: BufReader::new(response).lines(),
+        })
     }
 
     /// `DELETE /pods/{id}`
@@ -185,6 +207,72 @@ impl ApiClient {
     }
 }
 
+/// One change to a pod, as sent by `GET /watch?kind=Pod`:
+/// `{"type": "Added", "kind": "Pod", "object": { ...the pod... }}`.
+#[derive(Debug, Deserialize)]
+pub struct PodEvent {
+    /// `Added`, `Modified` or `Deleted`.
+    #[serde(rename = "type")]
+    pub event_type: String,
+    /// The pod as it is now (for `Deleted`: its last state).
+    pub object: Pod,
+}
+
+/// An open `GET /watch?kind=Pod` stream (see `ApiClient::watch_pods`).
+pub struct PodWatch {
+    lines: Lines<BufReader<Response>>,
+}
+
+impl Iterator for PodWatch {
+    type Item = Result<PodEvent, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let data = match next_sse_data(&mut self.lines)? {
+            Ok(data) => data,
+            Err(err) => {
+                return Some(Err(ClientError::Other(format!(
+                    "lost the watch connection: {err}"
+                ))))
+            }
+        };
+        Some(serde_json::from_str(&data).map_err(|err| {
+            ClientError::Other(format!("unexpected watch event from server: {err}"))
+        }))
+    }
+}
+
+/// Reads one server-sent events (SSE) message and returns its data, or
+/// `None` when the stream ends. A message is a few lines ended by an empty
+/// line, e.g.
+///
+/// ```text
+/// data: {"type":"Added","kind":"Pod","object":{...}}
+///
+/// ```
+///
+/// Lines starting with `:` are comments the server sends to keep the
+/// connection open; they and messages without `data:` are skipped.
+fn next_sse_data(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+) -> Option<io::Result<String>> {
+    let mut data: Vec<String> = Vec::new();
+    for line in lines {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => return Some(Err(err)),
+        };
+        if line.is_empty() {
+            if !data.is_empty() {
+                return Some(Ok(data.join("\n")));
+            }
+        } else if let Some(value) = line.strip_prefix("data:") {
+            // The space after `data:` is optional in SSE.
+            data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+        }
+    }
+    None
+}
+
 /// The innermost error message, e.g. "Connection refused (os error 61)"
 /// instead of reqwest's generic "error sending request for url (...)".
 fn root_cause(err: &dyn Error) -> String {
@@ -224,6 +312,33 @@ mod tests {
             client.url(&["nodes"]).as_str(),
             "http://example.com/k8s/nodes"
         );
+    }
+
+    fn sse_lines(text: &str) -> impl Iterator<Item = io::Result<String>> + '_ {
+        text.lines().map(|line| Ok(line.to_string()))
+    }
+
+    #[test]
+    fn sse_messages_are_split_and_comments_skipped() {
+        let mut lines = sse_lines(
+            ":keep-alive\n\n\
+             data: {\"a\":1}\n\n\
+             event: ignored\n\
+             data:{\"b\":2}\n\n\
+             data: line one\n\
+             data: line two\n\n",
+        );
+        let mut next = || next_sse_data(&mut lines).map(|data| data.unwrap());
+        assert_eq!(next().as_deref(), Some("{\"a\":1}"));
+        assert_eq!(next().as_deref(), Some("{\"b\":2}"));
+        assert_eq!(next().as_deref(), Some("line one\nline two"));
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn unfinished_sse_message_at_the_end_is_dropped() {
+        let mut lines = sse_lines("data: half a message\n");
+        assert!(next_sse_data(&mut lines).is_none());
     }
 
     #[test]

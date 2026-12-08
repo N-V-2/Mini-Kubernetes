@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::pods::{delete_pod_in, query_pods, spec_from_row, PodFilter};
 use super::{to_json, Store, StoreError};
+use crate::watch::WatchEvent;
 
 /// Columns in the order `deployment_from_row` expects.
 const SELECT_DEPLOYMENT: &str =
@@ -24,7 +25,9 @@ impl Store {
     /// template keep running with it.
     pub fn apply_deployment(&self, deployment: &Deployment) -> rusqlite::Result<Deployment> {
         let spec = &deployment.template;
-        self.conn().execute(
+        let conn = self.conn();
+        let existed = find_deployment(&conn, &deployment.name)?.is_some();
+        conn.execute(
             "INSERT INTO deployments (name, replicas, image, cpu_millis, memory_mb, ports, env)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(name) DO UPDATE SET
@@ -44,6 +47,13 @@ impl Store {
                 to_json(&spec.env)?,
             ],
         )?;
+
+        let event = if existed {
+            WatchEvent::modified(deployment.clone())
+        } else {
+            WatchEvent::added(deployment.clone())
+        };
+        self.publish(vec![event]);
         Ok(deployment.clone())
     }
 
@@ -74,7 +84,11 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        find_deployment(&conn, name)
+        let deployment = find_deployment(&conn, name)?;
+        if let Some(deployment) = &deployment {
+            self.publish(vec![WatchEvent::modified(deployment.clone())]);
+        }
+        Ok(deployment)
     }
 
     /// Deletes the deployment and deletes each of its pods with the same
@@ -88,22 +102,24 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
-        let removed = tx.execute("DELETE FROM deployments WHERE name = ?1", [name])?;
-        if removed == 0 {
+        let Some(deployment) = find_deployment(&tx, name)? else {
             return Err(StoreError::NotFound(format!(
                 "deployment '{name}' not found"
             )));
-        }
+        };
+        tx.execute("DELETE FROM deployments WHERE name = ?1", [name])?;
+        let mut events = vec![WatchEvent::deleted(deployment)];
 
         let owned = PodFilter {
             deployment: Some(name.to_string()),
             ..PodFilter::default()
         };
         for pod in query_pods(&tx, &owned)? {
-            delete_pod_in(&tx, &pod)?;
+            delete_pod_in(&tx, &pod, &mut events)?;
         }
 
         tx.commit()?;
+        self.publish(events);
         Ok(())
     }
 }

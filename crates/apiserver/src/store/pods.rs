@@ -3,6 +3,9 @@
 //! Every change that affects which resources are used on a node (binding,
 //! a pod failing, a pod being removed) recalculates that node's
 //! `allocatable` in the same transaction (see `refresh_allocatable`).
+//!
+//! Each change also produces `WatchEvent`s (for the pod and, if its
+//! `allocatable` changed, its node), published after the commit.
 
 use common::{
     CreatePodRequest, NodeStatus, Pod, PodPhase, PodSpec, PodStatusUpdate, Resources, Timestamp,
@@ -13,6 +16,7 @@ use uuid::Uuid;
 
 use super::nodes::{find_node, refresh_allocatable};
 use super::{conversion_error, json_column, to_json, Store, StoreError};
+use crate::watch::WatchEvent;
 
 /// Columns in the order `pod_from_row` expects.
 const SELECT_POD: &str = "SELECT id, deployment, image, cpu_millis, memory_mb, ports, env,
@@ -56,6 +60,7 @@ impl Store {
         insert_pod(&tx, &pod)?;
 
         tx.commit()?;
+        self.publish(vec![WatchEvent::added(pod.clone())]);
         Ok(pod)
     }
 
@@ -114,10 +119,14 @@ impl Store {
             "UPDATE pods SET node = ?1 WHERE id = ?2",
             params![node_name, id],
         )?;
-        refresh_allocatable(&tx, node_name)?;
+        pod.node = Some(node_name.to_string());
+        let mut events = vec![WatchEvent::modified(pod.clone())];
+        if let Some(node) = refresh_allocatable(&tx, node_name)? {
+            events.push(WatchEvent::modified(node));
+        }
         tx.commit()?;
 
-        pod.node = Some(node_name.to_string());
+        self.publish(events);
         Ok(pod)
     }
 
@@ -170,20 +179,26 @@ impl Store {
         pod.message = update.message.clone();
 
         let stopped = pod.phase == Terminating && pod.container_id.is_none();
+        let mut events = Vec::new();
         if stopped {
             tx.execute("DELETE FROM pods WHERE id = ?1", [id])?;
+            events.push(WatchEvent::deleted(pod.clone()));
         } else {
             tx.execute(
                 "UPDATE pods SET phase = ?1, container_id = ?2, message = ?3 WHERE id = ?4",
                 params![phase_to_str(pod.phase), pod.container_id, pod.message, id],
             )?;
+            events.push(WatchEvent::modified(pod.clone()));
         }
         // Removing a pod or marking it Failed frees its resources.
-        if let Some(node) = &pod.node {
-            refresh_allocatable(&tx, node)?;
+        if let Some(node_name) = &pod.node {
+            if let Some(node) = refresh_allocatable(&tx, node_name)? {
+                events.push(WatchEvent::modified(node));
+            }
         }
 
         tx.commit()?;
+        self.publish(events);
         Ok(pod)
     }
 
@@ -210,9 +225,11 @@ impl Store {
         let tx = conn.transaction()?;
 
         let pod = find_pod(&tx, id)?.ok_or_else(|| pod_not_found(id))?;
-        delete_pod_in(&tx, &pod)?;
+        let mut events = Vec::new();
+        delete_pod_in(&tx, &pod, &mut events)?;
 
         tx.commit()?;
+        self.publish(events);
         Ok(())
     }
 }
@@ -220,7 +237,13 @@ impl Store {
 /// The rules of `Store::delete_pod`, using a connection (or transaction) the
 /// caller has already locked. Deleting a deployment uses this for each of its
 /// pods, so both deletes follow exactly the same rules.
-pub(super) fn delete_pod_in(conn: &Connection, pod: &Pod) -> rusqlite::Result<()> {
+///
+/// Adds what changed to `events`; the caller publishes them after committing.
+pub(super) fn delete_pod_in(
+    conn: &Connection,
+    pod: &Pod,
+    events: &mut Vec<WatchEvent>,
+) -> rusqlite::Result<()> {
     let remove_now = match &pod.node {
         None => true,
         Some(node_name) => {
@@ -232,14 +255,22 @@ pub(super) fn delete_pod_in(conn: &Connection, pod: &Pod) -> rusqlite::Result<()
 
     if remove_now {
         conn.execute("DELETE FROM pods WHERE id = ?1", [&pod.id])?;
-    } else {
+        events.push(WatchEvent::deleted(pod.clone()));
+    } else if pod.phase != PodPhase::Terminating {
         conn.execute(
             "UPDATE pods SET phase = ?1 WHERE id = ?2",
             params![phase_to_str(PodPhase::Terminating), pod.id],
         )?;
+        let mut terminating = pod.clone();
+        terminating.phase = PodPhase::Terminating;
+        events.push(WatchEvent::modified(terminating));
     }
-    if let Some(node) = &pod.node {
-        refresh_allocatable(conn, node)?;
+    // Otherwise the pod is already Terminating on a Ready node: nothing to do.
+
+    if let Some(node_name) = &pod.node {
+        if let Some(node) = refresh_allocatable(conn, node_name)? {
+            events.push(WatchEvent::modified(node));
+        }
     }
     Ok(())
 }

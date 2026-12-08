@@ -22,6 +22,8 @@ apiserver = { path = "crates/apiserver" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+# Stream helpers for the `GET /watch` server-sent events stream.
+futures-util = "0.3"
 axum = "0.8"
 reqwest = { version = "0.12", features = ["json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

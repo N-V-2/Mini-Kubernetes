@@ -5,11 +5,12 @@
 //! unit-test with fixed timestamps.
 
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 
 use common::{Deployment, Manifest, Node, NodeStatus, Pod, PodPhase, Resources, Timestamp};
 
-use crate::client::{ApiClient, ClientError};
+use crate::client::{ApiClient, ClientError, PodEvent};
 use crate::table::{format_age, render};
 
 /// Why a command failed.
@@ -19,6 +20,8 @@ pub enum CliError {
     Client(ClientError),
     /// The manifest file could not be read or parsed.
     Manifest(String),
+    /// Writing to the terminal failed (e.g. `mkctl ... | head` closed it).
+    Output(std::io::Error),
 }
 
 impl From<ClientError> for CliError {
@@ -32,6 +35,7 @@ impl fmt::Display for CliError {
         match self {
             CliError::Client(err) => write!(f, "{err}"),
             CliError::Manifest(message) => write!(f, "{message}"),
+            CliError::Output(err) => write!(f, "cannot write output: {err}"),
         }
     }
 }
@@ -95,6 +99,52 @@ pub fn get_pods(
         });
     }
     Ok(pods_table(&pods, now))
+}
+
+/// `mkctl get pods --watch [--deployment <name>]`: prints the pods like
+/// `get pods`, then one line per pod change as it happens, until the user
+/// presses Ctrl-C. Lines are written to `out` as they arrive.
+pub fn watch_pods(
+    client: &ApiClient,
+    deployment: Option<&str>,
+    now: Timestamp,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    // Open the watch before listing, so a change made in between is not
+    // missed (at worst it shows up in the table and again as an event).
+    let events = client.watch_pods()?;
+
+    let table = get_pods(client, deployment, now)?;
+    write!(out, "{table}").map_err(CliError::Output)?;
+    out.flush().map_err(CliError::Output)?;
+
+    for event in events {
+        let event = event?;
+        if deployment.is_some_and(|name| event.object.deployment.as_deref() != Some(name)) {
+            continue;
+        }
+        writeln!(out, "{}", pod_event_line(&event)).map_err(CliError::Output)?;
+        out.flush().map_err(CliError::Output)?;
+    }
+
+    Err(CliError::Client(ClientError::Other(
+        "the API server closed the watch connection".to_string(),
+    )))
+}
+
+/// One line of `get pods --watch` output:
+/// `Modified   web-1a2b3c   Running       worker-1`.
+pub fn pod_event_line(event: &PodEvent) -> String {
+    let pod = &event.object;
+    let line = format!(
+        "{:<8}   {:<12}   {:<11}   {:<10}   {}",
+        event.event_type,
+        pod.id,
+        phase_name(pod.phase),
+        pod.node.as_deref().unwrap_or("<none>"),
+        pod.message.as_deref().unwrap_or_default(),
+    );
+    line.trim_end().to_string()
 }
 
 /// `mkctl get deployments`
@@ -349,6 +399,29 @@ mod tests {
              web-1a   Running   worker-1   nginx:1.27   2m\n\
              web-2b   Failed    worker-2   nginx:1.27   2m    exit code 1\n\
              web-3c   Pending   <none>     nginx:1.27   2m\n"
+        );
+    }
+
+    #[test]
+    fn pod_event_line_shows_type_pod_and_message() {
+        let mut failed = pod("web-1a2b3c", "web", Some("worker-1"), PodPhase::Failed);
+        failed.message = Some("exit code 1".into());
+        let event = PodEvent {
+            event_type: "Modified".into(),
+            object: failed,
+        };
+        assert_eq!(
+            pod_event_line(&event),
+            "Modified   web-1a2b3c     Failed        worker-1     exit code 1"
+        );
+
+        let event = PodEvent {
+            event_type: "Added".into(),
+            object: pod("web-9f8e7d", "web", None, PodPhase::Pending),
+        };
+        assert_eq!(
+            pod_event_line(&event),
+            "Added      web-9f8e7d     Pending       <none>"
         );
     }
 

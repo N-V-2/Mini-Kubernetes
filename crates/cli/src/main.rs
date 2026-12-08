@@ -13,6 +13,7 @@
 //! ```text
 //! mkctl apply -f examples/nginx.yaml
 //! mkctl get pods --deployment web
+//! mkctl get pods --watch
 //! mkctl scale deployment web --replicas 5
 //! mkctl delete pod web-1a2b3c
 //! ```
@@ -78,6 +79,9 @@ enum GetResource {
         /// Only pods of this deployment
         #[arg(long)]
         deployment: Option<String>,
+        /// Keep running and print a line each time a pod changes (Ctrl-C to stop)
+        #[arg(short = 'w', long)]
+        watch: bool,
     },
     /// List deployments
     #[command(visible_aliases = ["deployment", "deploy"])]
@@ -127,8 +131,18 @@ fn run(cli: Cli) -> Result<String, CliError> {
         Command::Apply { file } => commands::apply(&client, &file),
         Command::Get { resource } => match resource {
             GetResource::Nodes => commands::get_nodes(&client, now_millis()),
-            GetResource::Pods { deployment } => {
-                commands::get_pods(&client, deployment.as_deref(), now_millis())
+            GetResource::Pods {
+                deployment,
+                watch: false,
+            } => commands::get_pods(&client, deployment.as_deref(), now_millis()),
+            GetResource::Pods {
+                deployment,
+                watch: true,
+            } => {
+                // A watch prints as it goes instead of returning its output.
+                let mut out = std::io::stdout();
+                commands::watch_pods(&client, deployment.as_deref(), now_millis(), &mut out)?;
+                Ok(String::new())
             }
             GetResource::Deployments => commands::get_deployments(&client),
         },
@@ -182,8 +196,19 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Get {
-                resource: GetResource::Pods { deployment: Some(ref d) }
+                resource: GetResource::Pods { deployment: Some(ref d), watch: false }
             } if d == "web"
+        ));
+
+        let cli = Cli::try_parse_from(["mkctl", "get", "pods", "-w"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Get {
+                resource: GetResource::Pods {
+                    deployment: None,
+                    watch: true
+                }
+            }
         ));
 
         let cli = Cli::try_parse_from(["mkctl", "apply", "-f", "x.yaml"]).unwrap();

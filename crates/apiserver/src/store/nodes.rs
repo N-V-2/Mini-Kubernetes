@@ -4,6 +4,7 @@ use common::{Node, NodeStatus, RegisterNodeRequest, Resources, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{conversion_error, Store};
+use crate::watch::WatchEvent;
 
 /// Columns in the order `node_from_row` expects.
 const SELECT_NODE: &str = "SELECT name, address, capacity_cpu_millis, capacity_memory_mb,
@@ -23,6 +24,7 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
 
+        let existed = find_node(&tx, &request.name)?.is_some();
         let in_use = resources_in_use_on(&tx, &request.name)?;
         let node = Node {
             name: request.name.clone(),
@@ -58,17 +60,30 @@ impl Store {
         )?;
         tx.commit()?;
 
+        let event = if existed {
+            WatchEvent::modified(node.clone())
+        } else {
+            WatchEvent::added(node.clone())
+        };
+        self.publish(vec![event]);
         Ok(node)
     }
 
     /// Records a heartbeat: `last_heartbeat = now` and the node becomes
     /// `Ready`. Returns `false` if no node has this name.
     pub fn record_heartbeat(&self, name: &str, now: Timestamp) -> rusqlite::Result<bool> {
-        let changed = self.conn().execute(
+        let conn = self.conn();
+        let changed = conn.execute(
             "UPDATE nodes SET last_heartbeat = ?1, status = ?2 WHERE name = ?3",
             params![now, node_status_to_str(NodeStatus::Ready), name],
         )?;
-        Ok(changed > 0)
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(node) = find_node(&conn, name)? {
+            self.publish(vec![WatchEvent::modified(node)]);
+        }
+        Ok(true)
     }
 
     /// Sets the node's status. Returns the updated node, or `None` if no
@@ -86,7 +101,11 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        find_node(&conn, name)
+        let node = find_node(&conn, name)?;
+        if let Some(node) = &node {
+            self.publish(vec![WatchEvent::modified(node.clone())]);
+        }
+        Ok(node)
     }
 
     pub fn get_node(&self, name: &str) -> rusqlite::Result<Option<Node>> {
@@ -117,19 +136,26 @@ pub(super) fn find_node(conn: &Connection, name: &str) -> rusqlite::Result<Optio
 ///
 /// Called (inside the same transaction) after every change to which pods are
 /// on a node or what phase they are in, so `allocatable` never drifts.
-pub(super) fn refresh_allocatable(conn: &Connection, name: &str) -> rusqlite::Result<()> {
-    let Some(node) = find_node(conn, name)? else {
-        return Ok(()); // The node is gone, so there is nothing to update.
+///
+/// Returns the updated node if `allocatable` changed (so the caller can
+/// publish it to watchers), or `None` if nothing changed or the node is gone.
+pub(super) fn refresh_allocatable(conn: &Connection, name: &str) -> rusqlite::Result<Option<Node>> {
+    let Some(mut node) = find_node(conn, name)? else {
+        return Ok(None); // The node is gone, so there is nothing to update.
     };
     let allocatable = node
         .capacity
         .saturating_sub(&resources_in_use_on(conn, name)?);
+    if allocatable == node.allocatable {
+        return Ok(None);
+    }
     conn.execute(
         "UPDATE nodes SET allocatable_cpu_millis = ?1, allocatable_memory_mb = ?2
          WHERE name = ?3",
         params![allocatable.cpu_millis, allocatable.memory_mb, name],
     )?;
-    Ok(())
+    node.allocatable = allocatable;
+    Ok(Some(node))
 }
 
 /// Total resources of the pods bound to `node` that still hold resources.
