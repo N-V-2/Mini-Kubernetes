@@ -10,6 +10,8 @@
 //!   heartbeat loop.
 //! - [`runtime`]: the `ContainerRuntime` trait, the Docker implementation and
 //!   an in-memory fake for tests.
+//! - [`sync`]: pod reconciliation: `plan()` decides what to start, stop and
+//!   report so Docker matches the API server.
 //!
 //! The `kubelet` binary (`main.rs`) only wires these together.
 
@@ -17,3 +19,4 @@ pub mod api_client;
 pub mod config;
 pub mod heartbeat;
 pub mod runtime;
+pub mod sync;
