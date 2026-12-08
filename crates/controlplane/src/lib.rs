@@ -1,3 +1,4 @@
+pub mod api;
 pub mod controller;
 pub mod node_monitor;
 pub mod scheduler;

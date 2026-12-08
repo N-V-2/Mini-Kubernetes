@@ -1,6 +1,5 @@
 use common::{Node, NodeStatus, Timestamp, NODE_TIMEOUT_SECS};
 
-
 pub const NODE_TIMEOUT_MS: u64 = NODE_TIMEOUT_SECS * 1000;
 
 pub fn stale_nodes(nodes: &[Node], now: Timestamp) -> Vec<String> {

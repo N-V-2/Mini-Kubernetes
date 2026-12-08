@@ -1,22 +1,46 @@
+//! Controller manager: keeps each deployment's pod count at its `replicas`.
+//!
+//! `reconcile` is a pure function: it looks at a snapshot of deployments,
+//! pods and nodes and returns the actions needed to fix any differences.
+//! `main.rs` fetches the snapshot from the API server and carries out the
+//! actions, so all decisions here can be unit-tested without a cluster.
+//!
+//! The controller never sets a pod's phase itself. It only:
+//! - creates pods (`POST /pods`) when a deployment has too few, and
+//! - deletes pods (`DELETE /pods/{id}`) that are lost or no longer wanted.
+//!
+//! The API server decides whether a delete removes the record right away
+//! (unscheduled, `Failed`, or node `NotReady`/unknown) or marks the pod
+//! `Terminating` so the kubelet can stop its container first.
+
 use common::{Deployment, Node, NodeStatus, Pod, PodPhase, PodSpec};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+/// One change the controller wants the API server to make.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    /// `POST /pods` with this deployment and spec.
     CreatePod { deployment: String, spec: PodSpec },
+    /// `DELETE /pods/{id}`.
     DeletePod { id: String, reason: DeleteReason },
 }
 
+/// Why a pod is being deleted (logged, and checked by the tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteReason {
+    /// The container exited or could not start.
     Failed,
+    /// The pod's node is `NotReady` or no longer registered.
     NodeLost,
+    /// The pod's deployment no longer exists.
     Orphaned,
+    /// The deployment has more active pods than `replicas`.
     ScaleDown,
 }
 
-
+/// Compares desired state (deployments) with actual state (pods, nodes) and
+/// returns the actions that bring them back in line.
 pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Vec<Action> {
     let ready_nodes: HashSet<&str> = nodes
         .iter()
@@ -26,15 +50,28 @@ pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Ve
     let deployment_names: HashSet<&str> = deployments.iter().map(|d| d.name.as_str()).collect();
 
     let mut actions = Vec::new();
+    // Pods that count toward their deployment's replicas, grouped by owner.
     let mut healthy: HashMap<&str, Vec<&Pod>> = HashMap::new();
 
     for pod in pods {
+        if pod.phase == PodPhase::Terminating {
+            // Already on its way out, so it never counts toward replicas.
+            // Normally the kubelet stops the container and the API server
+            // then removes the record. If the node is gone, no kubelet will
+            // ever confirm, so the pod would be stuck holding its node's
+            // resources. Deleting it again makes the API server remove it now.
+            if on_lost_node(pod, &ready_nodes) {
+                actions.push(Action::DeletePod {
+                    id: pod.id.clone(),
+                    reason: DeleteReason::NodeLost,
+                });
+            }
+            continue;
+        }
+        // Pods created without a deployment are not ours to manage.
         let Some(owner) = pod.deployment.as_deref() else {
             continue;
         };
-        if pod.phase == PodPhase::Terminating {
-            continue;
-        }
         match lost_reason(pod, owner, &deployment_names, &ready_nodes) {
             Some(reason) => actions.push(Action::DeletePod {
                 id: pod.id.clone(),
@@ -49,6 +86,7 @@ pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Ve
         let desired = deployment.replicas as usize;
 
         if current.len() < desired {
+            // Too few: create the missing pods. The scheduler places them.
             for _ in current.len()..desired {
                 actions.push(Action::CreatePod {
                     deployment: deployment.name.clone(),
@@ -56,6 +94,7 @@ pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Ve
                 });
             }
         } else if current.len() > desired {
+            // Too many: delete the least useful pods first.
             let excess = current.len() - desired;
             current.sort_by_key(|p| scale_down_priority(p));
             for pod in current.into_iter().take(excess) {
@@ -70,7 +109,8 @@ pub fn reconcile(deployments: &[Deployment], pods: &[Pod], nodes: &[Node]) -> Ve
     actions
 }
 
-
+/// Why an active (non-`Terminating`) pod must be replaced, or `None` if it
+/// is healthy and counts toward its deployment's replicas.
 fn lost_reason(
     pod: &Pod,
     owner: &str,
@@ -83,13 +123,21 @@ fn lost_reason(
     if pod.phase == PodPhase::Failed {
         return Some(DeleteReason::Failed);
     }
-    match pod.node.as_deref() {
-        Some(node) if !ready_nodes.contains(node) => Some(DeleteReason::NodeLost),
-        _ => None,
+    if on_lost_node(pod, ready_nodes) {
+        return Some(DeleteReason::NodeLost);
     }
+    None
 }
 
+/// True if the pod is bound to a node that is `NotReady` or not registered.
+/// Unscheduled pods are not on any node, so they are never "lost".
+fn on_lost_node(pod: &Pod, ready_nodes: &HashSet<&str>) -> bool {
+    matches!(pod.node.as_deref(), Some(node) if !ready_nodes.contains(node))
+}
 
+/// Sort key for scale-down: pods that sort first are deleted first.
+/// Unscheduled before scheduled, Pending before Running, newest before
+/// oldest, and the id as a final tie-break so the order is deterministic.
 fn scale_down_priority(pod: &Pod) -> (bool, bool, Reverse<u64>, &str) {
     (
         pod.is_scheduled(),
@@ -247,6 +295,39 @@ mod tests {
         let actions = reconcile(&[deployment("web", 1)], &[leaving], &three_nodes());
         assert!(deletes(&actions).is_empty());
         assert_eq!(creates(&actions), 1);
+    }
+
+    #[test]
+    fn terminating_pod_on_a_dead_node_is_deleted_again() {
+        // No kubelet will confirm the stop, so the controller asks the API
+        // server to remove it; it still does not count toward replicas.
+        let mut nodes = three_nodes();
+        nodes[0].status = NodeStatus::NotReady;
+        let mut stuck = running_on("web-1", "web", "worker-1", 1);
+        stuck.phase = PodPhase::Terminating;
+        let actions = reconcile(&[deployment("web", 1)], &[stuck], &nodes);
+        assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::NodeLost)]);
+        assert_eq!(creates(&actions), 1);
+    }
+
+    #[test]
+    fn terminating_pod_on_an_unregistered_node_is_deleted_again() {
+        let mut stuck = running_on("web-1", "web", "worker-9", 1);
+        stuck.phase = PodPhase::Terminating;
+        let actions = reconcile(&[deployment("web", 0)], &[stuck], &three_nodes());
+        assert_eq!(deletes(&actions), vec![("web-1", DeleteReason::NodeLost)]);
+    }
+
+    #[test]
+    fn terminating_pod_of_a_deleted_deployment_on_a_dead_node_is_deleted() {
+        // After `mkctl delete`, the deployment is gone and its pods are
+        // Terminating. If their node then dies they must still be cleaned up.
+        let mut nodes = three_nodes();
+        nodes[2].status = NodeStatus::NotReady;
+        let mut stuck = running_on("old-1", "old", "worker-3", 1);
+        stuck.phase = PodPhase::Terminating;
+        let actions = reconcile(&[], &[stuck], &nodes);
+        assert_eq!(deletes(&actions), vec![("old-1", DeleteReason::NodeLost)]);
     }
 
     #[test]

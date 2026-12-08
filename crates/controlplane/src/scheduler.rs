@@ -1,12 +1,10 @@
 use common::{Node, NodeStatus, Pod, Resources};
 
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub pod_id: String,
     pub node: String,
 }
-
 
 pub fn pick_node<'a>(pod: &Pod, nodes: &'a [Node]) -> Option<&'a Node> {
     let request = &pod.spec.resources;
@@ -40,7 +38,6 @@ pub fn schedule(pods: &[Pod], nodes: &[Node]) -> Vec<Binding> {
     }
     bindings
 }
-
 
 fn score(node: &Node, request: &Resources) -> f64 {
     let left = node.allocatable.saturating_sub(request);
