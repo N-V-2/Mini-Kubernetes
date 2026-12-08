@@ -10,3 +10,17 @@ path = "src/main.rs"
 
 [dependencies]
 common = { workspace = true }
+# `env` lets --server fall back to $MKCTL_SERVER.
+clap = { workspace = true, features = ["env"] }
+# The blocking client keeps the CLI free of async code.
+reqwest = { workspace = true, features = ["blocking"] }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# The end-to-end tests in tests/ run the real `mkctl` binary against a real
+# API server started inside the test process.
+apiserver = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }

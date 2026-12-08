@@ -1,0 +1,383 @@
+//! What each `mkctl` command does. Each function returns the text to print,
+//! so `main.rs` only parses arguments and prints.
+//!
+//! The `*_table` functions only format data (no HTTP), so they are easy to
+//! unit-test with fixed timestamps.
+
+use std::fmt;
+use std::path::Path;
+
+use common::{Deployment, Manifest, Node, NodeStatus, Pod, PodPhase, Resources, Timestamp};
+
+use crate::client::{ApiClient, ClientError};
+use crate::table::{format_age, render};
+
+/// Why a command failed.
+#[derive(Debug)]
+pub enum CliError {
+    /// The request to the API server failed.
+    Client(ClientError),
+    /// The manifest file could not be read or parsed.
+    Manifest(String),
+}
+
+impl From<ClientError> for CliError {
+    fn from(err: ClientError) -> Self {
+        CliError::Client(err)
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CliError::Client(err) => write!(f, "{err}"),
+            CliError::Manifest(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// apply
+// ---------------------------------------------------------------------------
+
+/// `mkctl apply -f <file>`
+pub fn apply(client: &ApiClient, file: &Path) -> Result<String, CliError> {
+    let manifest = read_manifest(file)?;
+    let deployment = client.apply(&manifest)?;
+    Ok(format!(
+        "deployment/{} applied ({} {})\n",
+        deployment.name,
+        deployment.replicas,
+        plural(deployment.replicas, "replica", "replicas")
+    ))
+}
+
+/// Reads a YAML manifest like `examples/nginx.yaml`.
+pub fn read_manifest(file: &Path) -> Result<Manifest, CliError> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|err| CliError::Manifest(format!("cannot read {}: {err}", file.display())))?;
+    serde_saphyr::from_str(&text).map_err(|err| {
+        // The parser's message starts with its own "error: ", and main.rs
+        // already prints one.
+        let details = err.to_string();
+        let details = details.strip_prefix("error: ").unwrap_or(&details);
+        CliError::Manifest(format!(
+            "{} is not a valid manifest:\n{details}",
+            file.display()
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// get
+// ---------------------------------------------------------------------------
+
+/// `mkctl get nodes`
+pub fn get_nodes(client: &ApiClient, now: Timestamp) -> Result<String, CliError> {
+    let nodes = client.list_nodes()?;
+    if nodes.is_empty() {
+        return Ok("No nodes found.\n".to_string());
+    }
+    Ok(nodes_table(&nodes, now))
+}
+
+/// `mkctl get pods [--deployment <name>]`
+pub fn get_pods(
+    client: &ApiClient,
+    deployment: Option<&str>,
+    now: Timestamp,
+) -> Result<String, CliError> {
+    let pods = client.list_pods(deployment)?;
+    if pods.is_empty() {
+        return Ok(match deployment {
+            Some(name) => format!("No pods found for deployment {name}.\n"),
+            None => "No pods found.\n".to_string(),
+        });
+    }
+    Ok(pods_table(&pods, now))
+}
+
+/// `mkctl get deployments`
+pub fn get_deployments(client: &ApiClient) -> Result<String, CliError> {
+    let deployments = client.list_deployments()?;
+    if deployments.is_empty() {
+        return Ok("No deployments found.\n".to_string());
+    }
+    // READY needs each deployment's pods, so fetch all pods once.
+    let pods = client.list_pods(None)?;
+    Ok(deployments_table(&deployments, &pods))
+}
+
+pub fn nodes_table(nodes: &[Node], now: Timestamp) -> String {
+    let rows: Vec<Vec<String>> = nodes
+        .iter()
+        .map(|node| {
+            vec![
+                node.name.clone(),
+                node_status_name(node.status).to_string(),
+                format!(
+                    "{}/{}",
+                    cpu(node.allocatable.cpu_millis),
+                    cpu(node.capacity.cpu_millis)
+                ),
+                format!(
+                    "{}/{}",
+                    memory(node.allocatable.memory_mb),
+                    memory(node.capacity.memory_mb)
+                ),
+                node.address.clone(),
+                format_age(node.last_heartbeat, now),
+            ]
+        })
+        .collect();
+    render(
+        &[
+            "NAME",
+            "STATUS",
+            "CPU (FREE/TOTAL)",
+            "MEMORY (FREE/TOTAL)",
+            "ADDRESS",
+            "LAST HEARTBEAT",
+        ],
+        &rows,
+    )
+}
+
+pub fn pods_table(pods: &[Pod], now: Timestamp) -> String {
+    let rows: Vec<Vec<String>> = pods
+        .iter()
+        .map(|pod| {
+            vec![
+                pod.id.clone(),
+                phase_name(pod.phase).to_string(),
+                pod.node.clone().unwrap_or_else(|| "<none>".to_string()),
+                pod.spec.image.clone(),
+                format_age(pod.created_at, now),
+                pod.message.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    render(
+        &["NAME", "STATUS", "NODE", "IMAGE", "AGE", "MESSAGE"],
+        &rows,
+    )
+}
+
+/// READY is "Running pods / desired replicas", like `kubectl get deployments`.
+pub fn deployments_table(deployments: &[Deployment], pods: &[Pod]) -> String {
+    let rows: Vec<Vec<String>> = deployments
+        .iter()
+        .map(|deployment| {
+            let running = pods
+                .iter()
+                .filter(|pod| pod.deployment.as_deref() == Some(deployment.name.as_str()))
+                .filter(|pod| pod.phase == PodPhase::Running)
+                .count();
+            let resources: Resources = deployment.template.resources;
+            vec![
+                deployment.name.clone(),
+                format!("{running}/{}", deployment.replicas),
+                deployment.template.image.clone(),
+                cpu(resources.cpu_millis),
+                memory(resources.memory_mb),
+            ]
+        })
+        .collect();
+    render(&["NAME", "READY", "IMAGE", "CPU", "MEMORY"], &rows)
+}
+
+// ---------------------------------------------------------------------------
+// scale, delete
+// ---------------------------------------------------------------------------
+
+/// `mkctl scale deployment <name> --replicas <n>`
+pub fn scale_deployment(client: &ApiClient, name: &str, replicas: u32) -> Result<String, CliError> {
+    let deployment = client.scale(name, replicas)?;
+    Ok(format!(
+        "deployment/{} scaled to {} {}\n",
+        deployment.name,
+        deployment.replicas,
+        plural(deployment.replicas, "replica", "replicas")
+    ))
+}
+
+/// `mkctl delete deployment <name>`
+pub fn delete_deployment(client: &ApiClient, name: &str) -> Result<String, CliError> {
+    client.delete_deployment(name)?;
+    Ok(format!("deployment/{name} deleted\n"))
+}
+
+/// `mkctl delete pod <id>`
+pub fn delete_pod(client: &ApiClient, id: &str) -> Result<String, CliError> {
+    client.delete_pod(id)?;
+    Ok(format!("pod/{id} deleted\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Small formatting helpers
+// ---------------------------------------------------------------------------
+
+fn cpu(millis: u32) -> String {
+    format!("{millis}m")
+}
+
+fn memory(mb: u32) -> String {
+    format!("{mb}MB")
+}
+
+fn plural<'a>(count: u32, one: &'a str, many: &'a str) -> &'a str {
+    if count == 1 {
+        one
+    } else {
+        many
+    }
+}
+
+fn phase_name(phase: PodPhase) -> &'static str {
+    match phase {
+        PodPhase::Pending => "Pending",
+        PodPhase::Running => "Running",
+        PodPhase::Failed => "Failed",
+        PodPhase::Terminating => "Terminating",
+    }
+}
+
+fn node_status_name(status: NodeStatus) -> &'static str {
+    match status {
+        NodeStatus::Ready => "Ready",
+        NodeStatus::NotReady => "NotReady",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use common::{ManifestKind, PodSpec};
+
+    use super::*;
+
+    const NOW: Timestamp = 10_000_000;
+
+    fn spec(image: &str) -> PodSpec {
+        PodSpec {
+            image: image.into(),
+            resources: Resources::new(250, 128),
+            ports: vec![80],
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn pod(id: &str, deployment: &str, node: Option<&str>, phase: PodPhase) -> Pod {
+        Pod {
+            id: id.into(),
+            deployment: Some(deployment.into()),
+            spec: spec("nginx:1.27"),
+            node: node.map(String::from),
+            phase,
+            container_id: None,
+            message: None,
+            created_at: NOW - 125_000, // 2m ago
+        }
+    }
+
+    /// A path to a file in the repository's `examples/` directory.
+    fn example(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name)
+    }
+
+    #[test]
+    fn example_manifest_parses() {
+        let manifest = read_manifest(&example("nginx.yaml")).unwrap();
+        assert_eq!(manifest.kind, ManifestKind::Deployment);
+        assert_eq!(manifest.name, "web");
+        assert_eq!(manifest.replicas, 3);
+        assert_eq!(manifest.image, "nginx:1.27");
+        assert_eq!(manifest.resources, Resources::new(250, 128));
+        assert_eq!(manifest.ports, vec![80]);
+        assert_eq!(
+            manifest.env.get("GREETING").map(String::as_str),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_manifest_names_the_file() {
+        let missing = read_manifest(Path::new("no/such/file.yaml")).unwrap_err();
+        assert!(missing
+            .to_string()
+            .contains("cannot read no/such/file.yaml"));
+
+        // Cargo.toml exists but is not a manifest.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let invalid = read_manifest(&path).unwrap_err().to_string();
+        assert!(invalid.contains("is not a valid manifest"), "{invalid}");
+    }
+
+    #[test]
+    fn nodes_table_shows_free_and_total_resources() {
+        let node = Node {
+            name: "worker-1".into(),
+            address: "10.0.0.11:10250".into(),
+            capacity: Resources::new(2000, 2048),
+            allocatable: Resources::new(1750, 1920),
+            status: NodeStatus::Ready,
+            last_heartbeat: NOW - 3_000,
+        };
+        assert_eq!(
+            nodes_table(&[node], NOW),
+            "NAME       STATUS   CPU (FREE/TOTAL)   MEMORY (FREE/TOTAL)   ADDRESS           LAST HEARTBEAT\n\
+             worker-1   Ready    1750m/2000m        1920MB/2048MB         10.0.0.11:10250   3s\n"
+        );
+    }
+
+    #[test]
+    fn pods_table_shows_none_for_unscheduled_and_the_message() {
+        let mut failed = pod("web-2b", "web", Some("worker-2"), PodPhase::Failed);
+        failed.message = Some("exit code 1".into());
+        let pods = [
+            pod("web-1a", "web", Some("worker-1"), PodPhase::Running),
+            failed,
+            pod("web-3c", "web", None, PodPhase::Pending),
+        ];
+        assert_eq!(
+            pods_table(&pods, NOW),
+            "NAME     STATUS    NODE       IMAGE        AGE   MESSAGE\n\
+             web-1a   Running   worker-1   nginx:1.27   2m\n\
+             web-2b   Failed    worker-2   nginx:1.27   2m    exit code 1\n\
+             web-3c   Pending   <none>     nginx:1.27   2m\n"
+        );
+    }
+
+    #[test]
+    fn deployments_table_counts_only_running_pods_of_each_deployment() {
+        let deployments = [
+            Deployment {
+                name: "api".into(),
+                replicas: 1,
+                template: spec("api:2"),
+            },
+            Deployment {
+                name: "web".into(),
+                replicas: 3,
+                template: spec("nginx:1.27"),
+            },
+        ];
+        let pods = [
+            pod("web-1", "web", Some("worker-1"), PodPhase::Running),
+            pod("web-2", "web", Some("worker-2"), PodPhase::Running),
+            pod("web-3", "web", None, PodPhase::Pending),
+            pod("web-4", "web", Some("worker-1"), PodPhase::Terminating),
+            pod("other-1", "other", Some("worker-1"), PodPhase::Running),
+        ];
+        assert_eq!(
+            deployments_table(&deployments, &pods),
+            "NAME   READY   IMAGE        CPU    MEMORY\n\
+             api    0/1     api:2        250m   128MB\n\
+             web    2/3     nginx:1.27   250m   128MB\n"
+        );
+    }
+}

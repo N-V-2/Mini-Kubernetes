@@ -87,6 +87,11 @@ impl Store {
         })
     }
 
+    /// Runs a trivial query to check the database answers (`GET /healthz`).
+    pub fn ping(&self) -> rusqlite::Result<()> {
+        self.conn().query_row("SELECT 1", [], |_| Ok(()))
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         // The lock is "poisoned" if a thread panicked while holding it. The
         // connection itself is still usable (SQLite rolls back unfinished
