@@ -50,6 +50,16 @@ pub struct Config {
     /// Memory (MB) kept back for the OS and the kubelet; not offered to pods.
     #[arg(long, env = "KUBELET_RESERVE_MEMORY_MB", default_value_t = 256)]
     pub reserve_memory_mb: u32,
+
+    /// Report exactly this much CPU (millicores) instead of measuring it
+    /// (the reserve is not subtracted). For demos, e.g. 2000.
+    #[arg(long, env = "KUBELET_CAPACITY_CPU_MILLIS")]
+    pub capacity_cpu_millis: Option<u32>,
+
+    /// Report exactly this much memory (MB) instead of measuring it
+    /// (the reserve is not subtracted). For demos, e.g. 2048.
+    #[arg(long, env = "KUBELET_CAPACITY_MEMORY_MB")]
+    pub capacity_memory_mb: Option<u32>,
 }
 
 impl Config {
@@ -115,6 +125,22 @@ mod tests {
         );
         assert_eq!(config.sync_interval, Duration::from_secs(2));
         assert_eq!(config.reserve(), Resources::new(100, 256));
+        assert_eq!(config.capacity_cpu_millis, None);
+        assert_eq!(config.capacity_memory_mb, None);
+    }
+
+    #[test]
+    fn capacity_overrides() {
+        let config = parse(&[
+            "--node-name",
+            "w",
+            "--capacity-cpu-millis",
+            "2000",
+            "--capacity-memory-mb",
+            "2048",
+        ]);
+        assert_eq!(config.capacity_cpu_millis, Some(2000));
+        assert_eq!(config.capacity_memory_mb, Some(2048));
     }
 
     #[test]

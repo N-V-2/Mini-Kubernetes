@@ -6,6 +6,8 @@
 //! - [`config`]: command-line flags / `KUBELET_*` environment variables.
 //! - [`api_client`]: HTTP client for the API server (timeouts, status codes
 //!   mapped to outcomes, backoff).
+//! - [`heartbeat`]: capacity measurement, node registration and the
+//!   heartbeat loop.
 //! - [`runtime`]: the `ContainerRuntime` trait, the Docker implementation and
 //!   an in-memory fake for tests.
 //!
@@ -13,4 +15,5 @@
 
 pub mod api_client;
 pub mod config;
+pub mod heartbeat;
 pub mod runtime;

@@ -11,7 +11,7 @@ use bollard::errors::Error as BollardError;
 use bollard::image::CreateImageOptions;
 use bollard::models::{ContainerStateStatusEnum, HostConfig, PortBinding};
 use bollard::Docker;
-use common::Pod;
+use common::{Pod, Resources};
 use futures_util::StreamExt;
 
 use super::{
@@ -43,6 +43,23 @@ impl DockerRuntime {
     pub async fn ping(&self) -> Result<()> {
         self.docker.ping().await.map_err(docker_error)?;
         Ok(())
+    }
+
+    /// CPUs and memory available to containers, as Docker reports them
+    /// (`docker info`: NCPU, MemTotal). On Linux that's the machine; with
+    /// Docker Desktop (macOS/Windows) it's Docker's VM, which is what pods
+    /// can actually use.
+    pub async fn host_resources(&self) -> Result<Resources> {
+        let info = self.docker.info().await.map_err(docker_error)?;
+        match (info.ncpu, info.mem_total) {
+            (Some(cpus), Some(bytes)) if cpus > 0 && bytes > 0 => Ok(Resources::new(
+                u32::try_from(cpus.saturating_mul(1000)).unwrap_or(u32::MAX),
+                u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX),
+            )),
+            _ => Err(RuntimeError::Docker(
+                "docker info did not report NCPU/MemTotal".to_string(),
+            )),
+        }
     }
 
     /// `create_and_start`, with an optional command override. Pods have no
@@ -552,6 +569,15 @@ mod tests {
             "{state:?}"
         );
         rt.stop_and_remove(&id, 0).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon"]
+    async fn host_resources_come_from_docker() {
+        let resources = runtime().host_resources().await.expect("docker info");
+        assert!(resources.cpu_millis >= 1000, "{resources:?}");
+        assert_eq!(resources.cpu_millis % 1000, 0, "whole CPUs");
+        assert!(resources.memory_mb >= 256, "{resources:?}");
     }
 
     #[tokio::test]
