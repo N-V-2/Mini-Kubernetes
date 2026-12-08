@@ -72,12 +72,16 @@ where
     }
 }
 
-/// Scheduler: bind every unscheduled pod to the best `Ready` node.
+/// Scheduler: bind every unscheduled pod to the best `Ready` node,
+/// spreading each deployment's replicas across nodes.
 async fn scheduler_tick(api: &ApiClient) -> Result<()> {
-    let pods = api.list_unscheduled_pods().await?;
-    if pods.is_empty() {
+    // Cheap check first: most ticks there is nothing to schedule.
+    if api.list_unscheduled_pods().await?.is_empty() {
         return Ok(());
     }
+    // All pods, not just unscheduled ones: the scheduler counts where each
+    // deployment's replicas already run so it can spread new ones out.
+    let pods = api.list_pods().await?;
     let nodes = api.list_nodes().await?;
 
     for binding in scheduler::schedule(&pods, &nodes) {
