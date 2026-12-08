@@ -3,12 +3,9 @@
 //! Owner: Member 3 (Worker Node & Container Runtime)
 //! See docs/API.md for the endpoints this component uses.
 
-mod config;
-
 use clap::Parser;
+use kubelet::config::Config;
 use tracing_subscriber::EnvFilter;
-
-use crate::config::Config;
 
 fn main() -> anyhow::Result<()> {
     let config = Config::parse();
