@@ -13,6 +13,9 @@ common = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
+# Calls the kubelet for `GET /pods/{id}/logs`; `stream` passes its answer
+# through without buffering it.
+reqwest = { workspace = true, features = ["stream"] }
 rusqlite = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }

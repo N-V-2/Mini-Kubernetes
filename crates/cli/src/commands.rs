@@ -237,6 +237,16 @@ pub fn deployments_table(deployments: &[Deployment], pods: &[Pod]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// logs
+// ---------------------------------------------------------------------------
+
+/// `mkctl logs <pod-id> [--tail N]`: the API server fetches them from the
+/// kubelet on the pod's node.
+pub fn logs(client: &ApiClient, id: &str, tail: Option<usize>) -> Result<String, CliError> {
+    Ok(client.pod_logs(id, tail)?)
+}
+
+// ---------------------------------------------------------------------------
 // scale, delete
 // ---------------------------------------------------------------------------
 

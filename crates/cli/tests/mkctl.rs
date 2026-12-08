@@ -110,9 +110,14 @@ fn http() -> reqwest::blocking::Client {
 }
 
 fn register_node(server: &str, name: &str) {
+    register_node_at(server, name, "10.0.0.11:10250");
+}
+
+/// Registers a node whose kubelet listens at `address`.
+fn register_node_at(server: &str, name: &str, address: &str) {
     let request = RegisterNodeRequest {
         name: name.into(),
-        address: "10.0.0.11:10250".into(),
+        address: address.into(),
         capacity: Resources::new(2000, 2048),
     };
     let response = http()
@@ -451,4 +456,65 @@ fn get_pods_watch_prints_a_line_per_change() {
         running.starts_with("Modified") && running.contains("Running"),
         "{running}"
     );
+}
+
+/// Starts a fake kubelet on a free local port and returns its address. It
+/// answers `GET /containers/{id}/logs` with the container id and query string.
+fn start_fake_kubelet() -> String {
+    use axum::extract::{Path, RawQuery};
+
+    async fn logs(Path(container_id): Path<String>, RawQuery(query): RawQuery) -> String {
+        format!(
+            "logs of {container_id}\nquery: {}\n",
+            query.unwrap_or_default()
+        )
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+    let address = listener.local_addr().expect("local address");
+    listener.set_nonblocking(true).expect("non-blocking");
+
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let kubelet =
+                axum::Router::new().route("/containers/{id}/logs", axum::routing::get(logs));
+            axum::serve(listener, kubelet).await.expect("fake kubelet");
+        });
+    });
+    address.to_string()
+}
+
+#[test]
+fn logs_are_fetched_through_the_api_server() {
+    let server = start_server();
+    let kubelet = start_fake_kubelet();
+    register_node_at(&server, "worker-1", &kubelet);
+    let pod = create_pod(&server, "web");
+    run_pod_on(&server, &pod, "worker-1"); // container "c0ffee"
+
+    assert_eq!(
+        mkctl_ok(&server, &["logs", &pod.id]),
+        "logs of c0ffee\nquery: \n"
+    );
+    assert_eq!(
+        mkctl_ok(&server, &["logs", &pod.id, "--tail", "2"]),
+        "logs of c0ffee\nquery: tail=2\n"
+    );
+}
+
+#[test]
+fn logs_of_a_pod_without_a_container_explains_why() {
+    let server = start_server();
+    let pod = create_pod(&server, "web");
+
+    let err = mkctl_err(&server, &["logs", &pod.id]);
+    assert!(
+        err.contains("409") && err.contains("not scheduled"),
+        "{err}"
+    );
+
+    let err = mkctl_err(&server, &["logs", "web-000000"]);
+    assert!(err.contains("404"), "{err}");
 }

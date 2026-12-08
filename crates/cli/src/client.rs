@@ -120,6 +120,17 @@ impl ApiClient {
         })
     }
 
+    /// `GET /pods/{id}/logs`, or `?tail=N` for only the last N lines.
+    pub fn pod_logs(&self, id: &str, tail: Option<usize>) -> Result<String, ClientError> {
+        let mut request = self.http.get(self.url(&["pods", id, "logs"]));
+        if let Some(lines) = tail {
+            request = request.query(&[("tail", lines)]);
+        }
+        self.call(request)?
+            .text()
+            .map_err(|err| ClientError::Other(format!("cannot read the logs: {err}")))
+    }
+
     /// `DELETE /pods/{id}`
     pub fn delete_pod(&self, id: &str) -> Result<(), ClientError> {
         self.call(self.http.delete(self.url(&["pods", id])))
