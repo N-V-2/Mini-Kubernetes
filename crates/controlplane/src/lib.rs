@@ -1,4 +1,5 @@
 pub mod api;
+pub mod backoff;
 pub mod controller;
 pub mod node_monitor;
 pub mod scheduler;
