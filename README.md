@@ -44,10 +44,15 @@ mkctl get nodes
 mkctl get pods
 mkctl get deployments
 mkctl get pods --deployment web
+mkctl get pods --watch                   # then one line per pod change (Ctrl-C to stop)
 mkctl scale deployment web --replicas 5
 mkctl delete pod <id>
 mkctl delete deployment web
 ```
+
+Every change is also available as a server-sent events stream:
+`curl -N http://127.0.0.1:6443/watch` (or `/watch?kind=Pod|Node|Deployment`).
+Each message is `data: {"type":"Added|Modified|Deleted","kind":"Pod|Node|Deployment","object":{...}}`.
 
 ## Smoke test (no teammates needed)
 

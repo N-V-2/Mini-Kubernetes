@@ -12,6 +12,7 @@ path = "src/main.rs"
 common = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
+futures-util = { workspace = true }
 rusqlite = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }

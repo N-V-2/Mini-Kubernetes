@@ -4,8 +4,11 @@
 //! Each test starts its own server on a free port, so tests can run in
 //! parallel without seeing each other's objects.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use apiserver::store::Store;
 use common::{
@@ -383,5 +386,69 @@ fn bad_server_address_is_reported() {
     assert!(
         err.starts_with("error: 'http://' is not a valid server address"),
         "{err}"
+    );
+}
+
+/// Stops a long-running `mkctl` (e.g. `--watch`) when the test ends, even
+/// if an assertion failed.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+#[test]
+fn get_pods_watch_prints_a_line_per_change() {
+    let server = start_server();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mkctl"))
+        .args(["get", "pods", "--watch"])
+        .env("MKCTL_SERVER", &server)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("mkctl starts");
+    let output = child.stdout.take().expect("stdout");
+    let _child = KillOnDrop(child);
+
+    // Read mkctl's output on another thread, so the test can wait for each
+    // line with a timeout instead of hanging if it never comes.
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next_line = || {
+        lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a line from mkctl within 5 seconds")
+    };
+
+    // mkctl opens the watch before printing the table, so once the table is
+    // printed every change below is reported.
+    assert_eq!(next_line(), "No pods found.");
+
+    register_node(&server, "worker-1");
+    let pod = create_pod(&server, "web");
+    run_pod_on(&server, &pod, "worker-1");
+
+    let added = next_line();
+    assert!(
+        added.starts_with("Added") && added.contains(&pod.id),
+        "{added}"
+    );
+    let bound = next_line();
+    assert!(
+        bound.starts_with("Modified") && bound.contains("Pending") && bound.contains("worker-1"),
+        "{bound}"
+    );
+    let running = next_line();
+    assert!(
+        running.starts_with("Modified") && running.contains("Running"),
+        "{running}"
     );
 }

@@ -8,6 +8,7 @@
 //! - [`nodes`]: HTTP handlers for `/nodes`.
 //! - [`pods`]: HTTP handlers for `/pods`.
 //! - [`deployments`]: HTTP handlers for `/apply` and `/deployments`.
+//! - [`watch`]: `GET /watch`, a live stream of every change.
 //! - [`error`]: turns failures into `ErrorResponse` JSON.
 
 pub mod deployments;
@@ -15,6 +16,7 @@ pub mod error;
 pub mod nodes;
 pub mod pods;
 pub mod store;
+pub mod watch;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +39,7 @@ pub fn router(store: Store) -> Router {
         .merge(nodes::routes())
         .merge(pods::routes())
         .merge(deployments::routes())
+        .merge(watch::routes())
         // Unknown paths and wrong methods still answer with ErrorResponse JSON.
         .fallback(|| async { ApiError::NotFound("no such endpoint".to_string()) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
