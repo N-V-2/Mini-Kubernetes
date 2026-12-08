@@ -1,0 +1,52 @@
+//! REST API server and SQLite cluster state store
+//!
+//! Owner: Member 1 (Control Plane API, State & CLI)
+//! See docs/API.md for the endpoints this component serves.
+//!
+//! Layout:
+//! - [`store`]: the only code that touches SQLite.
+//! - [`nodes`]: HTTP handlers for `/nodes`.
+//! - [`pods`]: HTTP handlers for `/pods`.
+//! - [`deployments`]: HTTP handlers for `/apply` and `/deployments`.
+//! - [`error`]: turns failures into `ErrorResponse` JSON.
+
+pub mod deployments;
+pub mod error;
+pub mod nodes;
+pub mod pods;
+pub mod store;
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use common::Timestamp;
+
+use crate::error::ApiError;
+use crate::store::Store;
+
+/// State shared by every request handler.
+pub type AppState = Arc<Store>;
+
+/// Builds the full HTTP application around a store.
+pub fn router(store: Store) -> Router {
+    Router::new()
+        .merge(nodes::routes())
+        .merge(pods::routes())
+        .merge(deployments::routes())
+        // Unknown paths and wrong methods still answer with ErrorResponse JSON.
+        .fallback(|| async { ApiError::NotFound("no such endpoint".to_string()) })
+        .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        .with_state(Arc::new(store))
+}
+
+/// The current time as Unix milliseconds.
+///
+/// Every timestamp the server writes comes from here.
+pub fn now_millis() -> Timestamp {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as Timestamp)
+        // Only fails if the system clock is set before 1970.
+        .unwrap_or(0)
+}
