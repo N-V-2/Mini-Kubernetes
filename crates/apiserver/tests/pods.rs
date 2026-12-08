@@ -149,7 +149,7 @@ async fn list_pods_filters_combine() {
         &api_unscheduled,
         &lone,
     ];
-    let cases: [(&str, Vec<&Pod>); 9] = [
+    let cases: [(&str, Vec<&Pod>); 13] = [
         ("", all.to_vec()),
         ("?node=worker-1", vec![&web_1, &api_1]),
         (
@@ -161,6 +161,13 @@ async fn list_pods_filters_combine() {
         ("?deployment=web&node=worker-1", vec![&web_1]),
         ("?deployment=api&unscheduled=true", vec![&api_unscheduled]),
         ("?node=worker-1&unscheduled=true", vec![]),
+        ("?node=worker-1&unscheduled=false", vec![&web_1, &api_1]),
+        ("?deployment=web&unscheduled=false", vec![&web_1, &web_2]),
+        (
+            "?node=worker-1&unscheduled=false&deployment=api",
+            vec![&api_1],
+        ),
+        ("?deployment=web&node=worker-2&unscheduled=true", vec![]),
         ("?deployment=nope", vec![]),
     ];
     for (query, expected) in cases {
@@ -410,11 +417,20 @@ async fn status_report_for_unknown_pod_is_404() {
 #[tokio::test]
 async fn deleting_unscheduled_pod_removes_it_immediately() {
     let app = app();
+    add_node(&app, "worker-1", 2000, 2048).await;
+    bound_pod(&app, "worker-1", 100, 100).await; // holds resources
+    let before = Resources::new(1900, 1948);
     let pod = create_pod(&app, Some("web"), 250, 128).await;
+    assert_eq!(allocatable(&app, "worker-1").await, before);
 
     assert_eq!(delete(&app, &pod.id).await, StatusCode::NO_CONTENT);
     assert_eq!(find_pod(&app, &pod.id).await, None);
-    assert!(list_ids(&app, "").await.is_empty());
+    assert_eq!(
+        list_ids(&app, "?unscheduled=true").await,
+        Vec::<String>::new()
+    );
+    // It never reserved anything, so nothing comes back.
+    assert_eq!(allocatable(&app, "worker-1").await, before);
 }
 
 #[tokio::test]
@@ -467,10 +483,47 @@ async fn deleting_pod_on_ready_node_waits_for_kubelet() {
 async fn deleting_pod_on_not_ready_node_removes_it_immediately() {
     let app = app();
     add_node(&app, "worker-1", 2000, 2048).await;
+    // A second pod keeps holding resources, so a double return would show
+    // up as too much allocatable instead of being hidden at capacity.
+    let other = bound_pod(&app, "worker-1", 100, 100).await;
     let pod = bound_pod(&app, "worker-1", 250, 128).await;
     report(&app, &pod.id, PodPhase::Running, Some("a1b2c3")).await;
     set_node_status(&app, "worker-1", NodeStatus::NotReady).await;
+    assert_eq!(
+        allocatable(&app, "worker-1").await,
+        Resources::new(1650, 1820)
+    );
 
+    assert_eq!(delete(&app, &pod.id).await, StatusCode::NO_CONTENT);
+    assert_eq!(find_pod(&app, &pod.id).await, None);
+    let after = Resources::new(1900, 1948);
+    assert_eq!(allocatable(&app, "worker-1").await, after);
+
+    // Returned once: a second delete is 404 and changes nothing, and the
+    // node coming back Ready doesn't change it either.
+    assert_error(
+        send(&app, Method::DELETE, &format!("/pods/{}", pod.id), None).await,
+        StatusCode::NOT_FOUND,
+    );
+    set_node_status(&app, "worker-1", NodeStatus::Ready).await;
+    assert_eq!(allocatable(&app, "worker-1").await, after);
+    assert!(find_pod(&app, &other.id).await.is_some());
+}
+
+#[tokio::test]
+async fn deleting_terminating_pod_after_its_node_goes_not_ready_removes_it() {
+    let app = app();
+    add_node(&app, "worker-1", 2000, 2048).await;
+    let pod = bound_pod(&app, "worker-1", 250, 128).await;
+    report(&app, &pod.id, PodPhase::Running, Some("a1b2c3")).await;
+    assert_eq!(delete(&app, &pod.id).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        allocatable(&app, "worker-1").await,
+        Resources::new(1750, 1920)
+    );
+
+    // The kubelet can no longer confirm, so the controller deletes it again.
+    set_node_status(&app, "worker-1", NodeStatus::NotReady).await;
     assert_eq!(delete(&app, &pod.id).await, StatusCode::NO_CONTENT);
     assert_eq!(find_pod(&app, &pod.id).await, None);
     assert_eq!(
@@ -492,6 +545,30 @@ async fn deleting_failed_pod_removes_it_without_double_counting() {
     assert_eq!(delete(&app, &pod.id).await, StatusCode::NO_CONTENT);
     assert_eq!(find_pod(&app, &pod.id).await, None);
     assert_eq!(allocatable(&app, "worker-1").await, after_failure);
+}
+
+#[tokio::test]
+async fn bind_fail_delete_cycle_ends_exactly_at_capacity() {
+    let app = app();
+    let capacity = Resources::new(2000, 2048);
+    add_node(&app, "worker-1", capacity.cpu_millis, capacity.memory_mb).await;
+
+    let pod = bound_pod(&app, "worker-1", 250, 128).await;
+    assert_eq!(
+        allocatable(&app, "worker-1").await,
+        Resources::new(1750, 1920)
+    );
+    report(&app, &pod.id, PodPhase::Running, Some("a1b2c3")).await;
+
+    report(&app, &pod.id, PodPhase::Failed, Some("a1b2c3")).await;
+    assert_eq!(allocatable(&app, "worker-1").await, capacity);
+
+    assert_eq!(delete(&app, &pod.id).await, StatusCode::NO_CONTENT);
+    assert_eq!(find_pod(&app, &pod.id).await, None);
+    // Back at capacity, not above it.
+    assert_eq!(allocatable(&app, "worker-1").await, capacity);
+    let node = support::get_node(&app, "worker-1").await;
+    assert_eq!(node.allocatable, node.capacity);
 }
 
 #[tokio::test]

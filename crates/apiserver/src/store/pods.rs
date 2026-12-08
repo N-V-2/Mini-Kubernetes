@@ -189,8 +189,8 @@ impl Store {
 
     /// Deletes a pod (`DELETE /pods/{id}`).
     ///
-    /// The record is removed right away, giving its resources back, when no
-    /// kubelet needs to stop a container first:
+    /// The record is removed right away when no kubelet needs to stop a
+    /// container first:
     /// - the pod is not scheduled,
     /// - its node is `NotReady` (or no longer exists), or
     /// - the pod is `Failed` (its container has already exited).
@@ -198,6 +198,13 @@ impl Store {
     /// Otherwise the pod becomes `Terminating`: the kubelet stops the
     /// container and confirms with the "stopped" signal described on
     /// `update_pod_status`. Deleting a `Terminating` pod again is allowed.
+    ///
+    /// Resources: nothing is "added back" here. `refresh_allocatable`
+    /// recomputes the node's `allocatable` from the pods that still hold
+    /// resources (see `resources_in_use_on`), so a pod's resources come back
+    /// exactly once, whichever path removes it: an unscheduled pod never
+    /// counted, a `Failed` pod stopped counting when it failed, and a
+    /// `Terminating` pod stops counting when its record is deleted.
     pub fn delete_pod(&self, id: &str) -> Result<(), StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
