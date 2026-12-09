@@ -172,7 +172,7 @@ Start with polling; add `/watch` once everything works end to end.
 | Controller manager | 2 s | Compare each deployment's `replicas` with its active pods → `POST`/`DELETE /pods` |
 | Node monitor | 5 s | `GET /nodes`; mark stale nodes `NotReady` |
 
-## `GET /watch` (later milestone)
+## `GET /watch` 
 
 Server-sent events stream of changes, so loops can react immediately instead
 of polling. Proposed event shape:
