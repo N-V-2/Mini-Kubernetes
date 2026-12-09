@@ -78,15 +78,18 @@ cleanup() {
     if [ "$status" -ne 0 ] && [ -n "$FAILURE_HOOK" ]; then
         "$FAILURE_HOOK" || true
     fi
+    # `${a[@]+"${a[@]}"}` instead of `"${a[@]}"`: macOS's bash 3.2 treats an
+    # empty array as unbound under `set -u`, which would abort the cleanup
+    # and leave background processes running.
     local hook
-    for hook in "${EXIT_HOOKS[@]}"; do
+    for hook in ${EXIT_HOOKS[@]+"${EXIT_HOOKS[@]}"}; do
         "$hook" || true
     done
     local pid
-    for pid in "${CLEANUP_PIDS[@]}"; do
+    for pid in ${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}; do
         kill "$pid" 2>/dev/null || true
     done
-    for pid in "${CLEANUP_PIDS[@]}"; do
+    for pid in ${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}; do
         wait "$pid" 2>/dev/null || true
     done
     if [ "${#CLEANUP_PATHS[@]}" -gt 0 ]; then
