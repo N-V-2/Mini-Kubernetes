@@ -80,6 +80,22 @@ The script needs an empty cluster. To run it again, stop the API server
 (Ctrl+C) and start it again with a new `MINIK8S_DB`. Set `MKCTL_SERVER` or
 `MKCTL` to use a different server URL or `mkctl` binary.
 
+## Failover test (milestones 3–4)
+
+`scripts/failover-test.sh` runs the **real** API server and control plane
+with 3 fake kubelets and checks, in about a minute: apply (one pod per
+node), scale up to 5 (spread evenly) and down to 2, a crashed container
+being replaced, and a stopped worker going `NotReady` with its pods moved
+to healthy nodes and its resources freed.
+
+```bash
+scripts/failover-test.sh    # builds what it needs; needs curl and jq
+```
+
+It starts its own API server on port 6443 with a temporary database, so
+stop any other API server first. It stops everything it started when it
+exits, and prints the logs if a check fails.
+
 ## How we work (branching)
 
 - `main` is protected: changes go in through a pull request with 1 approval
