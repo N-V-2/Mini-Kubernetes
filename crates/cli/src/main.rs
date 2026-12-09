@@ -21,6 +21,7 @@
 
 mod client;
 mod commands;
+mod style;
 mod table;
 
 use std::path::PathBuf;
@@ -32,6 +33,7 @@ use common::Timestamp;
 
 use crate::client::ApiClient;
 use crate::commands::CliError;
+use crate::style::{Color, Style};
 
 #[derive(Parser)]
 #[command(name = "mkctl", version, about = "Control a Mini-Kubernetes cluster")]
@@ -127,7 +129,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("{} {err}", Style::for_stderr().paint("error:", Color::Red));
             ExitCode::FAILURE
         }
     }
@@ -136,24 +138,31 @@ fn main() -> ExitCode {
 /// Runs one command and returns what to print.
 fn run(cli: Cli) -> Result<String, CliError> {
     let client = ApiClient::new(&cli.server)?;
+    let style = Style::for_stdout();
     match cli.command {
         Command::Apply { file } => commands::apply(&client, &file),
         Command::Get { resource } => match resource {
-            GetResource::Nodes => commands::get_nodes(&client, now_millis()),
+            GetResource::Nodes => commands::get_nodes(&client, now_millis(), style),
             GetResource::Pods {
                 deployment,
                 watch: false,
-            } => commands::get_pods(&client, deployment.as_deref(), now_millis()),
+            } => commands::get_pods(&client, deployment.as_deref(), now_millis(), style),
             GetResource::Pods {
                 deployment,
                 watch: true,
             } => {
                 // A watch prints as it goes instead of returning its output.
                 let mut out = std::io::stdout();
-                commands::watch_pods(&client, deployment.as_deref(), now_millis(), &mut out)?;
+                commands::watch_pods(
+                    &client,
+                    deployment.as_deref(),
+                    now_millis(),
+                    style,
+                    &mut out,
+                )?;
                 Ok(String::new())
             }
-            GetResource::Deployments => commands::get_deployments(&client),
+            GetResource::Deployments => commands::get_deployments(&client, style),
         },
         Command::Scale { resource } => match resource {
             ScaleResource::Deployment { name, replicas } => {
