@@ -2,6 +2,8 @@
 
 use common::Timestamp;
 
+use crate::style::{Color, Style};
+
 /// Space between two columns.
 const GAP: &str = "   ";
 
@@ -14,7 +16,20 @@ const GAP: &str = "   ";
 ///
 /// Each column is as wide as its widest cell. Lines have no trailing spaces
 /// and every line ends with a newline.
+#[cfg(test)]
 pub fn render(headers: &[&str], rows: &[Vec<String>]) -> String {
+    render_styled(headers, rows, Style::PLAIN, |_, _| None)
+}
+
+/// Like [`render`], with a bold header row and each cell coloured by
+/// `cell_color(column, text)`. Column widths come from the plain text and only
+/// the text is coloured (not the padding), so columns still line up.
+pub fn render_styled(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    style: Style,
+    cell_color: impl Fn(usize, &str) -> Option<Color>,
+) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|header| width(header)).collect();
     for row in rows {
         for (column, cell) in row.iter().enumerate() {
@@ -26,15 +41,24 @@ pub fn render(headers: &[&str], rows: &[Vec<String>]) -> String {
 
     let mut out = String::new();
     let header_row: Vec<String> = headers.iter().map(|header| header.to_string()).collect();
-    for row in std::iter::once(&header_row).chain(rows) {
+    for (index, row) in std::iter::once(&header_row).chain(rows).enumerate() {
         let mut line = String::new();
         for (column, cell) in row.iter().enumerate() {
             if column > 0 {
                 line.push_str(GAP);
             }
-            // `{:<w$}` pads with spaces up to `w` characters (not bytes).
+            let color = if index == 0 {
+                Some(Color::Bold)
+            } else {
+                cell_color(column, cell)
+            };
+            line.push_str(&match color {
+                Some(color) => style.paint(cell, color),
+                None => cell.clone(),
+            });
+            // Pad with spaces up to the column width (in characters, not bytes).
             let column_width = widths.get(column).copied().unwrap_or(0);
-            line.push_str(&format!("{cell:<column_width$}"));
+            line.push_str(&" ".repeat(column_width.saturating_sub(width(cell))));
         }
         out.push_str(line.trim_end());
         out.push('\n');
@@ -128,6 +152,31 @@ mod tests {
              café   w-1\n\
              ab     w-2\n"
         );
+    }
+
+    #[test]
+    fn colored_cells_still_line_up() {
+        let rows = [
+            row(&["web-1", "Running", "x"]),
+            row(&["web-22", "Failed", ""]),
+        ];
+        let table = render_styled(
+            &["NAME", "STATUS", "M"],
+            &rows,
+            Style::COLOR,
+            |column, _| (column == 1).then_some(Color::Green),
+        );
+        assert_eq!(
+            table,
+            "\x1b[1mNAME\x1b[0m     \x1b[1mSTATUS\x1b[0m    \x1b[1mM\x1b[0m\n\
+             web-1    \x1b[32mRunning\x1b[0m   x\n\
+             web-22   \x1b[32mFailed\x1b[0m\n"
+        );
+        // Without colours it is exactly `render`.
+        let plain = render_styled(&["NAME", "STATUS", "M"], &rows, Style::PLAIN, |_, _| {
+            Some(Color::Red)
+        });
+        assert_eq!(plain, render(&["NAME", "STATUS", "M"], &rows));
     }
 
     #[test]

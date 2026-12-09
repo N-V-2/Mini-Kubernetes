@@ -11,7 +11,8 @@ use std::path::Path;
 use common::{Deployment, Manifest, Node, NodeStatus, Pod, PodPhase, Resources, Timestamp};
 
 use crate::client::{ApiClient, ClientError, PodEvent};
-use crate::table::{format_age, render};
+use crate::style::{event_color, node_status_color, phase_color, Color, Style};
+use crate::table::{format_age, render_styled};
 
 /// Why a command failed.
 #[derive(Debug)]
@@ -77,12 +78,12 @@ pub fn read_manifest(file: &Path) -> Result<Manifest, CliError> {
 // ---------------------------------------------------------------------------
 
 /// `mkctl get nodes`
-pub fn get_nodes(client: &ApiClient, now: Timestamp) -> Result<String, CliError> {
+pub fn get_nodes(client: &ApiClient, now: Timestamp, style: Style) -> Result<String, CliError> {
     let nodes = client.list_nodes()?;
     if nodes.is_empty() {
         return Ok("No nodes found.\n".to_string());
     }
-    Ok(nodes_table(&nodes, now))
+    Ok(nodes_table(&nodes, now, style))
 }
 
 /// `mkctl get pods [--deployment <name>]`
@@ -90,6 +91,7 @@ pub fn get_pods(
     client: &ApiClient,
     deployment: Option<&str>,
     now: Timestamp,
+    style: Style,
 ) -> Result<String, CliError> {
     let pods = client.list_pods(deployment)?;
     if pods.is_empty() {
@@ -98,7 +100,7 @@ pub fn get_pods(
             None => "No pods found.\n".to_string(),
         });
     }
-    Ok(pods_table(&pods, now))
+    Ok(pods_table(&pods, now, style))
 }
 
 /// `mkctl get pods --watch [--deployment <name>]`: prints the pods like
@@ -108,13 +110,14 @@ pub fn watch_pods(
     client: &ApiClient,
     deployment: Option<&str>,
     now: Timestamp,
+    style: Style,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     // Open the watch before listing, so a change made in between is not
     // missed (at worst it shows up in the table and again as an event).
     let events = client.watch_pods()?;
 
-    let table = get_pods(client, deployment, now)?;
+    let table = get_pods(client, deployment, now, style)?;
     write!(out, "{table}").map_err(CliError::Output)?;
     out.flush().map_err(CliError::Output)?;
 
@@ -123,7 +126,7 @@ pub fn watch_pods(
         if deployment.is_some_and(|name| event.object.deployment.as_deref() != Some(name)) {
             continue;
         }
-        writeln!(out, "{}", pod_event_line(&event)).map_err(CliError::Output)?;
+        writeln!(out, "{}", pod_event_line(&event, style)).map_err(CliError::Output)?;
         out.flush().map_err(CliError::Output)?;
     }
 
@@ -134,31 +137,41 @@ pub fn watch_pods(
 
 /// One line of `get pods --watch` output:
 /// `Modified   web-1a2b3c   Running       worker-1`.
-pub fn pod_event_line(event: &PodEvent) -> String {
+pub fn pod_event_line(event: &PodEvent, style: Style) -> String {
     let pod = &event.object;
+    let event_type = match event_color(&event.event_type) {
+        Some(color) => padded(style, &event.event_type, 8, color),
+        None => format!("{:<8}", event.event_type),
+    };
     let line = format!(
-        "{:<8}   {:<12}   {:<11}   {:<10}   {}",
-        event.event_type,
+        "{event_type}   {:<12}   {}   {:<10}   {}",
         pod.id,
-        phase_name(pod.phase),
+        padded(style, phase_name(pod.phase), 11, phase_color(pod.phase)),
         pod.node.as_deref().unwrap_or("<none>"),
         pod.message.as_deref().unwrap_or_default(),
     );
     line.trim_end().to_string()
 }
 
+/// `text` coloured, then padded with spaces to `width` characters (the
+/// colour codes don't count towards the width).
+fn padded(style: Style, text: &str, width: usize, color: Color) -> String {
+    let pad = width.saturating_sub(text.chars().count());
+    format!("{}{}", style.paint(text, color), " ".repeat(pad))
+}
+
 /// `mkctl get deployments`
-pub fn get_deployments(client: &ApiClient) -> Result<String, CliError> {
+pub fn get_deployments(client: &ApiClient, style: Style) -> Result<String, CliError> {
     let deployments = client.list_deployments()?;
     if deployments.is_empty() {
         return Ok("No deployments found.\n".to_string());
     }
     // READY needs each deployment's pods, so fetch all pods once.
     let pods = client.list_pods(None)?;
-    Ok(deployments_table(&deployments, &pods))
+    Ok(deployments_table(&deployments, &pods, style))
 }
 
-pub fn nodes_table(nodes: &[Node], now: Timestamp) -> String {
+pub fn nodes_table(nodes: &[Node], now: Timestamp, style: Style) -> String {
     let rows: Vec<Vec<String>> = nodes
         .iter()
         .map(|node| {
@@ -180,7 +193,7 @@ pub fn nodes_table(nodes: &[Node], now: Timestamp) -> String {
             ]
         })
         .collect();
-    render(
+    render_styled(
         &[
             "NAME",
             "STATUS",
@@ -190,10 +203,16 @@ pub fn nodes_table(nodes: &[Node], now: Timestamp) -> String {
             "LAST HEARTBEAT",
         ],
         &rows,
+        style,
+        |column, cell| match (column, cell) {
+            (1, "Ready") => Some(node_status_color(NodeStatus::Ready)),
+            (1, _) => Some(node_status_color(NodeStatus::NotReady)),
+            _ => None,
+        },
     )
 }
 
-pub fn pods_table(pods: &[Pod], now: Timestamp) -> String {
+pub fn pods_table(pods: &[Pod], now: Timestamp, style: Style) -> String {
     let rows: Vec<Vec<String>> = pods
         .iter()
         .map(|pod| {
@@ -207,14 +226,20 @@ pub fn pods_table(pods: &[Pod], now: Timestamp) -> String {
             ]
         })
         .collect();
-    render(
+    render_styled(
         &["NAME", "STATUS", "NODE", "IMAGE", "AGE", "MESSAGE"],
         &rows,
+        style,
+        |column, cell| match column {
+            1 => phase_from_name(cell).map(phase_color),
+            2 if cell == "<none>" => Some(Color::Grey),
+            _ => None,
+        },
     )
 }
 
 /// READY is "Running pods / desired replicas", like `kubectl get deployments`.
-pub fn deployments_table(deployments: &[Deployment], pods: &[Pod]) -> String {
+pub fn deployments_table(deployments: &[Deployment], pods: &[Pod], style: Style) -> String {
     let rows: Vec<Vec<String>> = deployments
         .iter()
         .map(|deployment| {
@@ -233,7 +258,17 @@ pub fn deployments_table(deployments: &[Deployment], pods: &[Pod]) -> String {
             ]
         })
         .collect();
-    render(&["NAME", "READY", "IMAGE", "CPU", "MEMORY"], &rows)
+    // READY: green when every replica runs, yellow otherwise.
+    render_styled(
+        &["NAME", "READY", "IMAGE", "CPU", "MEMORY"],
+        &rows,
+        style,
+        |column, cell| match (column, cell.split_once('/')) {
+            (1, Some((running, wanted))) if running == wanted => Some(Color::Green),
+            (1, Some(_)) => Some(Color::Yellow),
+            _ => None,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +335,17 @@ fn phase_name(phase: PodPhase) -> &'static str {
         PodPhase::Failed => "Failed",
         PodPhase::Terminating => "Terminating",
     }
+}
+
+fn phase_from_name(name: &str) -> Option<PodPhase> {
+    [
+        PodPhase::Pending,
+        PodPhase::Running,
+        PodPhase::Failed,
+        PodPhase::Terminating,
+    ]
+    .into_iter()
+    .find(|phase| phase_name(*phase) == name)
 }
 
 fn node_status_name(status: NodeStatus) -> &'static str {
@@ -388,7 +434,7 @@ mod tests {
             last_heartbeat: NOW - 3_000,
         };
         assert_eq!(
-            nodes_table(&[node], NOW),
+            nodes_table(&[node], NOW, Style::PLAIN),
             "NAME       STATUS   CPU (FREE/TOTAL)   MEMORY (FREE/TOTAL)   ADDRESS           LAST HEARTBEAT\n\
              worker-1   Ready    1750m/2000m        1920MB/2048MB         10.0.0.11:10250   3s\n"
         );
@@ -404,7 +450,7 @@ mod tests {
             pod("web-3c", "web", None, PodPhase::Pending),
         ];
         assert_eq!(
-            pods_table(&pods, NOW),
+            pods_table(&pods, NOW, Style::PLAIN),
             "NAME     STATUS    NODE       IMAGE        AGE   MESSAGE\n\
              web-1a   Running   worker-1   nginx:1.27   2m\n\
              web-2b   Failed    worker-2   nginx:1.27   2m    exit code 1\n\
@@ -421,7 +467,7 @@ mod tests {
             object: failed,
         };
         assert_eq!(
-            pod_event_line(&event),
+            pod_event_line(&event, Style::PLAIN),
             "Modified   web-1a2b3c     Failed        worker-1     exit code 1"
         );
 
@@ -430,7 +476,7 @@ mod tests {
             object: pod("web-9f8e7d", "web", None, PodPhase::Pending),
         };
         assert_eq!(
-            pod_event_line(&event),
+            pod_event_line(&event, Style::PLAIN),
             "Added      web-9f8e7d     Pending       <none>"
         );
     }
@@ -457,10 +503,55 @@ mod tests {
             pod("other-1", "other", Some("worker-1"), PodPhase::Running),
         ];
         assert_eq!(
-            deployments_table(&deployments, &pods),
+            deployments_table(&deployments, &pods, Style::PLAIN),
             "NAME   READY   IMAGE        CPU    MEMORY\n\
              api    0/1     api:2        250m   128MB\n\
              web    2/3     nginx:1.27   250m   128MB\n"
         );
+    }
+
+    #[test]
+    fn colored_pods_table_colors_status_and_keeps_alignment() {
+        let pods = [
+            pod("web-1a", "web", Some("worker-1"), PodPhase::Running),
+            pod("web-3c", "web", None, PodPhase::Pending),
+        ];
+        let colored = pods_table(&pods, NOW, Style::COLOR);
+        assert!(colored.contains("\x1b[32mRunning\x1b[0m"), "{colored:?}");
+        assert!(colored.contains("\x1b[33mPending\x1b[0m"), "{colored:?}");
+        assert!(colored.contains("\x1b[90m<none>\x1b[0m"), "{colored:?}");
+        // Removing the colour codes gives exactly the plain table.
+        assert_eq!(strip_ansi(&colored), pods_table(&pods, NOW, Style::PLAIN));
+    }
+
+    #[test]
+    fn colored_event_line_keeps_columns() {
+        let event = PodEvent {
+            event_type: "Deleted".into(),
+            object: pod("web-1a2b3c", "web", Some("worker-1"), PodPhase::Terminating),
+        };
+        let colored = pod_event_line(&event, Style::COLOR);
+        assert!(
+            colored.starts_with("\x1b[1;31mDeleted\x1b[0m"),
+            "{colored:?}"
+        );
+        assert_eq!(strip_ansi(&colored), pod_event_line(&event, Style::PLAIN));
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 }
