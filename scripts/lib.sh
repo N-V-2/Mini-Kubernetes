@@ -11,6 +11,9 @@
 #   track_file <path>                  file or directory, deleted on exit
 #   on_failure <function>              called first if the script fails
 #                                      (e.g. to print logs)
+#   on_exit <function>                 called on every exit, before the
+#                                      background processes are stopped
+#                                      (e.g. to stop a cluster)
 
 # ---------------------------------------------------------------------------
 # Output and checks (same as in smoke-test.sh)
@@ -40,6 +43,7 @@ expect_eq() {
 CLEANUP_PIDS=()
 CLEANUP_PATHS=()
 FAILURE_HOOK=""
+EXIT_HOOKS=()
 
 # track_file PATH: delete PATH (file or directory) when the script exits.
 track_file() {
@@ -49,6 +53,11 @@ track_file() {
 # on_failure FUNCTION: call FUNCTION before cleaning up if the script fails.
 on_failure() {
     FAILURE_HOOK="$1"
+}
+
+# on_exit FUNCTION: call FUNCTION when the script exits (success or failure).
+on_exit() {
+    EXIT_HOOKS+=("$1")
 }
 
 # start_bg LOG_FILE COMMAND...: run COMMAND in the background with its output
@@ -61,13 +70,18 @@ start_bg() {
     CLEANUP_PIDS+=("$LAST_PID")
 }
 
-# The one exit trap: stop background processes, then delete temp files.
+# The one exit trap: print logs on failure, run the exit hooks, stop
+# background processes, then delete temp files.
 cleanup() {
     local status=$?
     trap - EXIT
     if [ "$status" -ne 0 ] && [ -n "$FAILURE_HOOK" ]; then
         "$FAILURE_HOOK" || true
     fi
+    local hook
+    for hook in "${EXIT_HOOKS[@]}"; do
+        "$hook" || true
+    done
     local pid
     for pid in "${CLEANUP_PIDS[@]}"; do
         kill "$pid" 2>/dev/null || true

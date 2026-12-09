@@ -83,18 +83,26 @@ The script needs an empty cluster. To run it again, stop the API server
 ## Failover test (milestones 3–4)
 
 `scripts/failover-test.sh` runs the **real** API server and control plane
-with 3 fake kubelets and checks, in about a minute: apply (one pod per
-node), scale up to 5 (spread evenly) and down to 2, a crashed container
-being replaced, and a stopped worker going `NotReady` with its pods moved
-to healthy nodes and its resources freed.
+and checks: apply (one pod per node), scale up to 5 (spread evenly) and down
+to 2, a crashed container being replaced, a stopped worker going `NotReady`
+with its pods moved to healthy nodes and its resources freed, and that worker
+coming back without anything moving back.
 
 ```bash
-scripts/failover-test.sh    # builds what it needs; needs curl and jq
+scripts/failover-test.sh          # 3 fake kubelets (curl), ~1 min; needs curl and jq
+scripts/failover-test.sh --real   # real kubelets + Docker containers, ~2 min; also needs Docker
 ```
 
-It starts its own API server on port 6443 with a temporary database, so
-stop any other API server first. It stops everything it started when it
-exits, and prints the logs if a check fails.
+`--real` starts the whole cluster with `scripts/local-cluster.sh`, crashes a
+pod with `docker kill`, stops a worker with `local-cluster.sh stop-node`, and
+also checks that the number of containers always matches the number of pods
+(including that a restarted worker removes its leftover container).
+
+Both modes start their own API server on port 6443 with a temporary
+database, so stop any other API server first. `--real` also refuses to start
+while minik8s containers exist, because it removes all of them when it
+exits. The script stops everything it started when it exits, and prints the
+logs if a check fails.
 
 ## How we work (branching)
 
