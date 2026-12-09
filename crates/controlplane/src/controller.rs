@@ -115,10 +115,11 @@ pub fn reconcile(
         // Crashed pods: replace them now, or keep them while backing off.
         // A kept pod still holds its replica's place, so no new pod is
         // created for it yet.
-        let mut kept = 0;
+        let mut kept: Vec<&Pod> = Vec::new();
+        let mut wait = 0;
         let crashed_pods = crashed.remove(name).unwrap_or_default();
         if !crashed_pods.is_empty() {
-            let wait = backoff.wait_ms(name, now);
+            wait = backoff.wait_ms(name, now);
             if wait == 0 {
                 for pod in &crashed_pods {
                     actions.push(Action::DeletePod {
@@ -129,26 +130,34 @@ pub fn reconcile(
                 // All of this tick's crashes count as one replacement.
                 backoff.record_restart(name, now);
             } else {
-                kept = crashed_pods.len();
-                actions.push(Action::BackOff {
-                    deployment: name.to_string(),
-                    crashed: kept,
-                    retry_in_ms: wait,
-                });
+                kept = crashed_pods;
+                kept.sort_by_key(|p| p.id.as_str()); // deterministic order
             }
         }
 
-        if current.len() + kept < desired {
+        let total = current.len() + kept.len();
+        if total < desired {
             // Too few: create the missing pods. The scheduler places them.
-            for _ in current.len() + kept..desired {
+            for _ in total..desired {
                 actions.push(Action::CreatePod {
                     deployment: deployment.name.clone(),
                     spec: deployment.template.clone(),
                 });
             }
-        } else if current.len() > desired {
-            // Too many: delete the least useful pods first.
-            let excess = current.len() - desired;
+        } else if total > desired {
+            // Too many: delete the least useful pods first. A crashed pod
+            // that is only being kept for its backoff is the least useful
+            // of all, so it goes before any healthy pod (like Kubernetes).
+            let mut excess = total - desired;
+            let broken = excess.min(kept.len());
+            for pod in kept.drain(..broken) {
+                actions.push(Action::DeletePod {
+                    id: pod.id.clone(),
+                    reason: DeleteReason::ScaleDown,
+                });
+            }
+            excess -= broken;
+
             current.sort_by_key(|p| scale_down_priority(p));
             for pod in current.into_iter().take(excess) {
                 actions.push(Action::DeletePod {
@@ -156,6 +165,15 @@ pub fn reconcile(
                     reason: DeleteReason::ScaleDown,
                 });
             }
+        }
+
+        // Crashed pods still kept after scale-down wait for their backoff.
+        if !kept.is_empty() {
+            actions.push(Action::BackOff {
+                deployment: name.to_string(),
+                crashed: kept.len(),
+                retry_in_ms: wait,
+            });
         }
     }
 
@@ -569,9 +587,10 @@ mod tests {
     }
 
     #[test]
-    fn scaling_down_while_backing_off_still_removes_extra_pods() {
-        // replicas 1, two Running and one crashed pod kept: one Running pod
-        // is extra and goes; the crashed pod waits for its backoff.
+    fn scaling_down_while_backing_off_removes_crashed_pods_first() {
+        // replicas 1: two Running and one crashed pod kept for its backoff.
+        // Two pods are extra: the crashed one goes first, then the newest
+        // Running one.
         let mut backoff = CrashBackoff::default();
         backoff.record_restart("web", 0);
         backoff.record_restart("web", 0);
@@ -587,7 +606,62 @@ mod tests {
             &mut backoff,
             1_000,
         );
+        assert_eq!(
+            deletes(&actions),
+            vec![
+                ("web-3", DeleteReason::ScaleDown),
+                ("web-2", DeleteReason::ScaleDown)
+            ]
+        );
+        assert_eq!(creates(&actions), 0);
+        assert!(backoffs(&actions).is_empty());
+    }
+
+    #[test]
+    fn scaling_down_by_the_crashed_count_keeps_every_healthy_pod() {
+        // replicas 3 -> 2 with two Running and one crashed pod kept:
+        // only the crashed pod is removed.
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0);
+        let pods = vec![
+            running_on("web-1", "web", "worker-1", 1),
+            running_on("web-2", "web", "worker-2", 2),
+            crashed_on("web-3", "web", "worker-3"),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 2)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            1_000,
+        );
+        assert_eq!(deletes(&actions), vec![("web-3", DeleteReason::ScaleDown)]);
+        assert_eq!(creates(&actions), 0);
+        assert!(backoffs(&actions).is_empty());
+    }
+
+    #[test]
+    fn crashed_pods_not_needed_for_scale_down_keep_waiting() {
+        // replicas 3 -> 2 with one Running and two crashed pods kept: one
+        // crashed pod is removed, the other keeps waiting for its backoff.
+        let mut backoff = CrashBackoff::default();
+        backoff.record_restart("web", 0);
+        backoff.record_restart("web", 0);
+        let pods = vec![
+            running_on("web-1", "web", "worker-1", 1),
+            crashed_on("web-2", "web", "worker-2"),
+            crashed_on("web-3", "web", "worker-3"),
+        ];
+        let actions = reconcile(
+            &[deployment("web", 2)],
+            &pods,
+            &three_nodes(),
+            &mut backoff,
+            1_000,
+        );
         assert_eq!(deletes(&actions), vec![("web-2", DeleteReason::ScaleDown)]);
         assert_eq!(creates(&actions), 0);
+        assert_eq!(backoffs(&actions), vec![("web", 1, 4_000)]);
     }
 }
