@@ -3,9 +3,12 @@
 //! Owner: Member 3 (Worker Node & Container Runtime)
 //! See docs/API.md for the endpoints this component uses.
 //!
-//! Startup: read config → measure capacity → register with the API server
-//! (retrying until it is up) → send heartbeats until Ctrl+C / SIGTERM.
-//! Containers are never stopped on shutdown; a restarted kubelet adopts them.
+//! Startup: read config → open the HTTP port (logs, healthz) → measure
+//! capacity → register with the API server (retrying until it is up) → run
+//! the pod sync loop and the heartbeats until Ctrl+C / SIGTERM. Containers are never stopped on shutdown; a restarted
+//! kubelet adopts them.
+
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
@@ -14,6 +17,9 @@ use kubelet::api_client::{ApiClient, Backoff};
 use kubelet::config::Config;
 use kubelet::heartbeat::{self, UsageSampler};
 use kubelet::runtime::DockerRuntime;
+use kubelet::server;
+use kubelet::sync::SyncLoop;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -36,6 +42,17 @@ async fn main() -> anyhow::Result<()> {
         sync_interval = ?config.sync_interval,
         "kubelet starting"
     );
+
+    // Open the port first: if it is taken (e.g. two kubelets on one port),
+    // stop now, before registering a node whose logs nobody could reach.
+    let listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot listen on {} (port in use? pick another with --listen-addr)",
+                config.listen_addr
+            )
+        })?;
 
     let client = ApiClient::new(config.api_base()).context("API server URL")?;
     let docker = DockerRuntime::connect(config.node_name.clone()).context("Docker client")?;
@@ -66,6 +83,11 @@ async fn main() -> anyhow::Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
+    // The kubelet's HTTP API: `/healthz` and container logs for `mkctl logs`.
+    let docker = Arc::new(docker);
+    let server_task = tokio::spawn(server::serve(listener, docker.clone(), shutdown_rx.clone()));
+    tracing::info!(listen_addr = %config.listen_addr, "HTTP server listening (/healthz, /containers/{{id}}/logs)");
+
     let registration = RegisterNodeRequest {
         name: config.node_name.clone(),
         address: config.advertise_addr(),
@@ -80,6 +102,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Pod sync (start / stop / report containers) runs next to the heartbeats.
+    let sync = SyncLoop::new(client.clone(), docker, config.node_name.clone());
+    let sync_task = tokio::spawn(sync.run(config.sync_interval, shutdown_rx.clone()));
+
     let mut sampler = UsageSampler::new();
     heartbeat::run_heartbeat_loop(
         client,
@@ -89,6 +115,14 @@ async fn main() -> anyhow::Result<()> {
         shutdown_rx,
     )
     .await;
+    if let Err(error) = sync_task.await {
+        tracing::error!(%error, "sync loop ended abnormally");
+    }
+    match server_task.await {
+        Ok(Ok(())) => tracing::info!("HTTP server stopped"),
+        Ok(Err(error)) => tracing::error!(%error, "HTTP server failed"),
+        Err(error) => tracing::error!(%error, "HTTP server ended abnormally"),
+    }
 
     tracing::info!("kubelet stopped (containers are left running)");
     Ok(())

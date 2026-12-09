@@ -26,13 +26,25 @@
 //! - A `Failed` pod's container is kept until the pod is deleted, so
 //!   `mkctl logs` still works while the controller waits to replace it.
 //! - A `Terminating` pod is never reported as anything but stopped.
+//!
+//! [`SyncLoop`] runs `plan()` every sync interval and carries the actions
+//! out (see its docs).
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use common::{Pod, PodPhase};
+use common::{Pod, PodPhase, PodStatusUpdate};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{interval, MissedTickBehavior};
 
-use crate::runtime::{ContainerState, ManagedContainer};
+use crate::api_client::{ApiClient, StatusOutcome};
+use crate::heartbeat::wait_for_shutdown;
+use crate::runtime::{
+    ContainerRuntime, ContainerState, ManagedContainer, PortMapping, RuntimeError,
+};
 
 /// Why a container is stopped without a status report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,10 +65,12 @@ pub enum Action {
     /// Pull the image if needed, create + start the container, then report
     /// `Running`. (Failures are reported as `Failed` by the sync loop.)
     Start { pod: Pod },
-    /// The pod's container is running: report `Running` with its id.
+    /// The pod's container is running: report `Running` with its id (and
+    /// its host ports in the message).
     ReportRunning {
         pod_id: String,
         container_id: String,
+        ports: Vec<PortMapping>,
     },
     /// Report `Failed`. The container (if any) is left in place for logs.
     ReportFailed {
@@ -165,6 +179,7 @@ fn plan_pod(pod: &Pod, containers: &[&ManagedContainer], actions: &mut Vec<Actio
                 ContainerState::Running => actions.push(Action::ReportRunning {
                     pod_id,
                     container_id: c.container_id.clone(),
+                    ports: c.ports.clone(),
                 }),
                 state @ ContainerState::Exited { .. } => actions.push(Action::ReportFailed {
                     pod_id,
@@ -196,6 +211,7 @@ fn plan_pod(pod: &Pod, containers: &[&ManagedContainer], actions: &mut Vec<Actio
                         actions.push(Action::ReportRunning {
                             pod_id,
                             container_id: c.container_id.clone(),
+                            ports: c.ports.clone(),
                         });
                     }
                 }
@@ -232,6 +248,402 @@ pub fn failure_message(state: &ContainerState) -> String {
         }
         ContainerState::Running => "container is running".to_string(),
         ContainerState::Other(state) => format!("container is {state}"),
+    }
+}
+
+impl Action {
+    /// The pod this action is about.
+    pub fn pod_id(&self) -> &str {
+        match self {
+            Action::Start { pod } => &pod.id,
+            Action::ReportRunning { pod_id, .. }
+            | Action::ReportFailed { pod_id, .. }
+            | Action::Stop { pod_id, .. }
+            | Action::Terminate { pod_id, .. }
+            | Action::Unusual { pod_id, .. } => pod_id,
+        }
+    }
+}
+
+/// `"ports: 80->32768, 443->32769"` for the `Running` message, so
+/// `mkctl get pods` shows where to reach the app. `None` without ports.
+pub fn ports_message(ports: &[PortMapping]) -> Option<String> {
+    if ports.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = ports
+        .iter()
+        .map(|p| format!("{}->{}", p.container_port, p.host_port))
+        .collect();
+    Some(format!("ports: {}", list.join(", ")))
+}
+
+// ---------------------------------------------------------------------------
+// The sync loop
+// ---------------------------------------------------------------------------
+
+/// How long shutdown waits for starts/stops that are already in progress.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(15);
+
+/// Runs [`plan`] every sync interval and carries out its actions.
+///
+/// Each tick:
+/// 1. `GET /pods?node=me` and the managed containers from Docker. If either
+///    fails, the tick does **nothing** (an unreachable API server must never
+///    look like "no pods", which would stop every container); the outage is
+///    logged once and the next tick tries again.
+/// 2. `plan()`.
+/// 3. The actions of each pod run in a background task, in order (so slow
+///    image pulls never block other pods). A pod whose previous work is still
+///    running is skipped this tick, so it is never started twice.
+///
+/// Every status report re-reads the pod first and is skipped if the pod is
+/// now `Terminating` or gone, so a delete is never overwritten. Anything that
+/// fails is logged and naturally retried: the next tick sees the same
+/// difference and plans the same action again.
+pub struct SyncLoop {
+    worker: Worker,
+    node: String,
+    /// Pods with background work in progress.
+    busy: Arc<Mutex<HashSet<String>>>,
+    tasks: JoinSet<()>,
+    api_reachable: bool,
+    docker_reachable: bool,
+    /// `Unusual` containers already logged (id, state): logged once, not every tick.
+    unusual_logged: HashSet<(String, String)>,
+}
+
+impl SyncLoop {
+    pub fn new(
+        client: ApiClient,
+        runtime: Arc<dyn ContainerRuntime>,
+        node: impl Into<String>,
+    ) -> Self {
+        Self {
+            worker: Worker { client, runtime },
+            node: node.into(),
+            busy: Arc::default(),
+            tasks: JoinSet::new(),
+            api_reachable: true,
+            docker_reachable: true,
+            unusual_logged: HashSet::new(),
+        }
+    }
+
+    /// Ticks every `period` until shutdown, then lets work in progress finish
+    /// (up to 15 s). Containers are left running.
+    pub async fn run(mut self, period: Duration, mut shutdown: watch::Receiver<bool>) {
+        let mut timer = interval(period);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = timer.tick() => self.tick().await,
+                () = wait_for_shutdown(&mut shutdown) => break,
+            }
+        }
+        if tokio::time::timeout(SHUTDOWN_WAIT, self.wait_idle())
+            .await
+            .is_err()
+        {
+            tracing::warn!("sync loop stopped with work still in progress");
+        }
+        tracing::info!(node = %self.node, "sync loop stopped");
+    }
+
+    /// One reconciliation pass. Returns as soon as the work is handed to
+    /// background tasks; use [`SyncLoop::wait_idle`] to wait for it.
+    pub async fn tick(&mut self) {
+        // Forget finished tasks.
+        while self.tasks.try_join_next().is_some() {}
+
+        let pods = match self.worker.client.pods_on_node(&self.node).await {
+            Ok(pods) => {
+                if !self.api_reachable {
+                    tracing::info!(node = %self.node, "API server reachable again; pod sync resumed");
+                    self.api_reachable = true;
+                }
+                pods
+            }
+            Err(error) => {
+                if self.api_reachable {
+                    tracing::warn!(node = %self.node, %error, "cannot list pods; containers are left as they are until the API server answers");
+                    self.api_reachable = false;
+                }
+                return;
+            }
+        };
+        let containers = match self.worker.runtime.list_managed().await {
+            Ok(containers) => {
+                if !self.docker_reachable {
+                    tracing::info!(node = %self.node, "Docker reachable again; pod sync resumed");
+                    self.docker_reachable = true;
+                }
+                containers
+            }
+            Err(error) => {
+                if self.docker_reachable {
+                    tracing::warn!(node = %self.node, %error, "cannot list containers; retrying every sync");
+                    self.docker_reachable = false;
+                }
+                return;
+            }
+        };
+
+        // Group the actions per pod, keeping their order.
+        let mut groups: Vec<(String, Vec<Action>)> = Vec::new();
+        let mut unusual_now = HashSet::new();
+        for action in plan(&pods, &containers) {
+            if let Action::Unusual {
+                pod_id,
+                container_id,
+                state,
+            } = &action
+            {
+                let key = (container_id.clone(), state.clone());
+                if !self.unusual_logged.contains(&key) {
+                    tracing::warn!(pod = %pod_id, container_id = %short(container_id), %state, "container is in a state the kubelet never sets; leaving it alone");
+                }
+                unusual_now.insert(key);
+                continue;
+            }
+            let pod_id = action.pod_id().to_string();
+            match groups.iter_mut().find(|(id, _)| *id == pod_id) {
+                Some((_, group)) => group.push(action),
+                None => groups.push((pod_id, vec![action])),
+            }
+        }
+        self.unusual_logged = unusual_now;
+
+        for (pod_id, group) in groups {
+            let Some(guard) = BusyGuard::claim(&self.busy, &pod_id) else {
+                continue; // still working on this pod from an earlier tick
+            };
+            let worker = self.worker.clone();
+            self.tasks.spawn(async move {
+                let _guard = guard;
+                for action in group {
+                    worker.execute(action).await;
+                }
+            });
+        }
+    }
+
+    /// Waits until all background work has finished.
+    pub async fn wait_idle(&mut self) {
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+/// Marks a pod as busy; unmarks it when dropped (even if the task panics).
+struct BusyGuard {
+    busy: Arc<Mutex<HashSet<String>>>,
+    pod_id: String,
+}
+
+impl BusyGuard {
+    fn claim(busy: &Arc<Mutex<HashSet<String>>>, pod_id: &str) -> Option<Self> {
+        lock(busy).insert(pod_id.to_string()).then(|| Self {
+            busy: Arc::clone(busy),
+            pod_id: pod_id.to_string(),
+        })
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        lock(&self.busy).remove(&self.pod_id);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// First 12 characters of a container id, like `docker ps` shows.
+fn short(container_id: &str) -> &str {
+    container_id.get(..12).unwrap_or(container_id)
+}
+
+/// Carries out single actions against the runtime and the API server.
+#[derive(Clone)]
+struct Worker {
+    client: ApiClient,
+    runtime: Arc<dyn ContainerRuntime>,
+}
+
+impl Worker {
+    async fn execute(&self, action: Action) {
+        match action {
+            Action::Start { pod } => self.start(&pod).await,
+            Action::ReportRunning {
+                pod_id,
+                container_id,
+                ports,
+            } => {
+                tracing::info!(pod = %pod_id, container_id = %short(&container_id), "container is running");
+                self.report(&pod_id, running_update(container_id, &ports))
+                    .await;
+            }
+            Action::ReportFailed {
+                pod_id,
+                container_id,
+                message,
+            } => {
+                tracing::warn!(pod = %pod_id, %message, "container failed; reporting Failed (the controller replaces the pod)");
+                self.report(&pod_id, failed_update(container_id, message))
+                    .await;
+            }
+            Action::Stop {
+                container_id,
+                pod_id,
+                reason,
+            } => {
+                tracing::info!(pod = %pod_id, container_id = %short(&container_id), ?reason, "stopping container");
+                if let Err(error) = self.runtime.stop_and_remove(&container_id, None).await {
+                    tracing::warn!(pod = %pod_id, container_id = %short(&container_id), %error, "could not stop container; will retry");
+                }
+            }
+            Action::Terminate {
+                pod_id,
+                container_ids,
+            } => self.terminate(&pod_id, &container_ids).await,
+            // Logged by the loop; nothing to do.
+            Action::Unusual { .. } => {}
+        }
+    }
+
+    /// Pull → create + start → report `Running`. An image that can't be
+    /// pulled or a container that can't start is reported `Failed`; Docker
+    /// itself being unavailable is just retried next tick.
+    async fn start(&self, pod: &Pod) {
+        tracing::info!(pod = %pod.id, image = %pod.spec.image, "starting pod");
+        match self.runtime.pull_image(&pod.spec.image).await {
+            Ok(()) => {}
+            Err(RuntimeError::ImagePull(error)) => {
+                let message = format!("ImagePullError: {error}");
+                tracing::warn!(pod = %pod.id, %message, "image pull failed; reporting Failed");
+                self.report(&pod.id, failed_update(None, message)).await;
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(pod = %pod.id, %error, "cannot pull image; will retry");
+                return;
+            }
+        }
+
+        let container_id = match self.runtime.create_and_start(pod).await {
+            Ok(id) => id,
+            Err(RuntimeError::StartFailed(error)) => {
+                let message = format!("StartError: {error}");
+                tracing::warn!(pod = %pod.id, %message, "container did not start; reporting Failed");
+                self.report(&pod.id, failed_update(None, message)).await;
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(pod = %pod.id, %error, "cannot create container; will retry");
+                return;
+            }
+        };
+
+        let ports = self.ports_of(&container_id).await;
+        tracing::info!(
+            pod = %pod.id,
+            container_id = %short(&container_id),
+            ports = %ports_message(&ports).unwrap_or_default(),
+            "container started"
+        );
+        self.report(&pod.id, running_update(container_id, &ports))
+            .await;
+    }
+
+    async fn ports_of(&self, container_id: &str) -> Vec<PortMapping> {
+        match self.runtime.list_managed().await {
+            Ok(containers) => containers
+                .into_iter()
+                .find(|c| c.container_id == container_id)
+                .map(|c| c.ports)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Stops every container of a `Terminating` pod, then confirms with the
+    /// stopped signal. If any stop fails, nothing is confirmed (the pod keeps
+    /// its resources) and the next tick tries again.
+    async fn terminate(&self, pod_id: &str, container_ids: &[String]) {
+        for id in container_ids {
+            if let Err(error) = self.runtime.stop_and_remove(id, None).await {
+                tracing::warn!(pod = %pod_id, container_id = %short(id), %error, "could not stop container; will retry before confirming");
+                return;
+            }
+        }
+        let stopped = PodStatusUpdate {
+            phase: PodPhase::Terminating,
+            container_id: None,
+            message: None,
+        };
+        match self.client.update_pod_status(pod_id, &stopped).await {
+            Ok(StatusOutcome::Updated(_)) => {
+                tracing::info!(pod = %pod_id, containers = container_ids.len(), "pod stopped and deleted");
+            }
+            Ok(StatusOutcome::Gone) => tracing::debug!(pod = %pod_id, "pod was already deleted"),
+            Ok(StatusOutcome::Rejected(reason)) => {
+                tracing::warn!(pod = %pod_id, %reason, "stop confirmation rejected");
+            }
+            Err(error) => {
+                tracing::warn!(pod = %pod_id, %error, "cannot confirm the stop; will retry");
+            }
+        }
+    }
+
+    /// Sends a `Running`/`Failed` report, unless the pod is now being deleted
+    /// or gone (never overwrite a delete; the server would refuse it too).
+    async fn report(&self, pod_id: &str, update: PodStatusUpdate) {
+        match self.client.get_pod(pod_id).await {
+            Ok(Some(pod)) if pod.phase == PodPhase::Terminating => {
+                tracing::debug!(pod = %pod_id, "pod is being deleted; status report skipped");
+                return;
+            }
+            Ok(None) => {
+                tracing::debug!(pod = %pod_id, "pod is gone; status report skipped");
+                return;
+            }
+            Ok(Some(_)) => {}
+            Err(error) => {
+                tracing::warn!(pod = %pod_id, %error, "cannot re-check pod before reporting; will retry");
+                return;
+            }
+        }
+        match self.client.update_pod_status(pod_id, &update).await {
+            Ok(StatusOutcome::Updated(_)) => {
+                tracing::info!(pod = %pod_id, phase = ?update.phase, "status reported");
+            }
+            Ok(StatusOutcome::Gone) => tracing::debug!(pod = %pod_id, "pod is gone"),
+            Ok(StatusOutcome::Rejected(reason)) => {
+                tracing::info!(pod = %pod_id, %reason, "status report not accepted; skipped");
+            }
+            Err(error) => {
+                tracing::warn!(pod = %pod_id, %error, "status report failed; will retry");
+            }
+        }
+    }
+}
+
+fn running_update(container_id: String, ports: &[PortMapping]) -> PodStatusUpdate {
+    PodStatusUpdate {
+        phase: PodPhase::Running,
+        container_id: Some(container_id),
+        message: ports_message(ports),
+    }
+}
+
+fn failed_update(container_id: Option<String>, message: String) -> PodStatusUpdate {
+    PodStatusUpdate {
+        phase: PodPhase::Failed,
+        container_id,
+        message: Some(message),
     }
 }
 
@@ -301,11 +713,17 @@ mod tests {
     fn pending_pod_with_running_container_is_adopted() {
         // E.g. the kubelet restarted after creating it but before reporting.
         let p = pod("web-1", PodPhase::Pending, None);
+        let mut c = running("c1", "web-1");
+        c.ports = vec![PortMapping {
+            container_port: 80,
+            host_port: 32768,
+        }];
         assert_eq!(
-            plan(&[p], &[running("c1", "web-1")]),
+            plan(&[p], &[c.clone()]),
             vec![Action::ReportRunning {
                 pod_id: "web-1".into(),
-                container_id: "c1".into()
+                container_id: "c1".into(),
+                ports: c.ports,
             }]
         );
     }
@@ -323,7 +741,8 @@ mod tests {
             plan(&[p], &[running("c2", "web-1")]),
             vec![Action::ReportRunning {
                 pod_id: "web-1".into(),
-                container_id: "c2".into()
+                container_id: "c2".into(),
+                ports: vec![],
             }]
         );
     }

@@ -215,15 +215,12 @@ impl ContainerRuntime for DockerRuntime {
         self.create_and_start_with_cmd(pod, None).await
     }
 
-    async fn stop_and_remove(&self, container_id: &str, grace_secs: u64) -> Result<()> {
-        let options = StopContainerOptions {
-            t: i64::try_from(grace_secs).unwrap_or(i64::MAX),
-        };
-        match self
-            .docker
-            .stop_container(container_id, Some(options))
-            .await
-        {
+    async fn stop_and_remove(&self, container_id: &str, grace_secs: Option<u64>) -> Result<()> {
+        // No grace given: Docker's own default (10 s, or the image's StopTimeout).
+        let options = grace_secs.map(|secs| StopContainerOptions {
+            t: i64::try_from(secs).unwrap_or(i64::MAX),
+        });
+        match self.docker.stop_container(container_id, options).await {
             Ok(()) => {}
             Err(e) => match status_code(&e) {
                 Some(304) => {}             // already stopped
@@ -480,8 +477,8 @@ mod tests {
         assert!(listed[0].ports[0].host_port > 0);
 
         // Stop + remove, twice (second time it's already gone).
-        rt.stop_and_remove(&id, 5).await.expect("stop");
-        rt.stop_and_remove(&id, 5).await.expect("stop again");
+        rt.stop_and_remove(&id, Some(5)).await.expect("stop");
+        rt.stop_and_remove(&id, Some(5)).await.expect("stop again");
         assert!(rt.list_managed().await.unwrap().is_empty());
         assert_eq!(
             rt.inspect(&id).await,
@@ -503,7 +500,7 @@ mod tests {
         assert_eq!(a.list_managed().await.unwrap().len(), 1);
         assert!(b.list_managed().await.unwrap().is_empty());
 
-        a.stop_and_remove(&id, 0).await.unwrap();
+        a.stop_and_remove(&id, Some(0)).await.unwrap();
     }
 
     #[tokio::test]
@@ -513,7 +510,7 @@ mod tests {
         let pod = pod(ALPINE, 100, 32, vec![]);
         rt.pull_image(ALPINE).await.expect("pull");
         let id = rt
-            .create_and_start_with_cmd(&pod, sh("echo hello; echo world >&2; exit 3"))
+            .create_and_start_with_cmd(&pod, sh("echo hello; sleep 0.2; echo world >&2; exit 3"))
             .await
             .expect("create");
 
@@ -538,7 +535,7 @@ mod tests {
         assert!(all.contains("hello") && all.contains("world"), "{all:?}");
         assert_eq!(rt.logs(&id, Some(1)).await.unwrap(), "world\n");
 
-        rt.stop_and_remove(&id, 0).await.unwrap();
+        rt.stop_and_remove(&id, Some(0)).await.unwrap();
         assert!(matches!(
             rt.logs(&id, None).await,
             Err(RuntimeError::NotFound(_))
@@ -568,7 +565,7 @@ mod tests {
             ),
             "{state:?}"
         );
-        rt.stop_and_remove(&id, 0).await.unwrap();
+        rt.stop_and_remove(&id, Some(0)).await.unwrap();
     }
 
     #[tokio::test]
@@ -611,7 +608,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].container_id, second);
 
-        rt.stop_and_remove(&second, 0).await.unwrap();
+        rt.stop_and_remove(&second, Some(0)).await.unwrap();
     }
 
     #[tokio::test]
