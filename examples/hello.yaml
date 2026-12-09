@@ -1,0 +1,18 @@
+# Usage: mkctl apply -f examples/hello.yaml
+#
+# Demo web app: every request is answered with the name of the container
+# that served it ("Server name: <short container id>"), so you can see that
+# each replica is a separate container, and which node runs it
+# (`docker ps` / `mkctl get pods`). Each request also shows up in
+# `mkctl logs <pod>`.
+#
+#   curl localhost:<host port from the MESSAGE column of `mkctl get pods`>
+kind: Deployment
+name: hello
+replicas: 3
+image: nginxdemos/hello:plain-text
+resources:
+  cpu_millis: 100   # 0.1 core
+  memory_mb: 64
+ports:
+  - 80

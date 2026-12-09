@@ -10,6 +10,10 @@
 //!   heartbeat loop.
 //! - [`runtime`]: the `ContainerRuntime` trait, the Docker implementation and
 //!   an in-memory fake for tests.
+//! - [`sync`]: pod reconciliation: `plan()` decides what to start, stop and
+//!   report so Docker matches the API server; `SyncLoop` carries it out.
+//! - [`server`]: the kubelet's HTTP API (`/healthz`, container logs for
+//!   `mkctl logs`).
 //!
 //! The `kubelet` binary (`main.rs`) only wires these together.
 
@@ -17,3 +21,5 @@ pub mod api_client;
 pub mod config;
 pub mod heartbeat;
 pub mod runtime;
+pub mod server;
+pub mod sync;

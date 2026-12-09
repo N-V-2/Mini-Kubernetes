@@ -101,9 +101,10 @@ pub trait ContainerRuntime: Send + Sync {
     /// be present (call [`ContainerRuntime::pull_image`] first).
     async fn create_and_start(&self, pod: &Pod) -> Result<String>;
 
-    /// Stops the container (SIGTERM, then SIGKILL after `grace_secs`) and
-    /// removes it. Succeeds if the container is already gone.
-    async fn stop_and_remove(&self, container_id: &str, grace_secs: u64) -> Result<()>;
+    /// Stops the container (SIGTERM, then SIGKILL after `grace_secs`; `None`
+    /// = the engine's default, 10 s for Docker) and removes it. Succeeds if
+    /// the container is already gone.
+    async fn stop_and_remove(&self, container_id: &str, grace_secs: Option<u64>) -> Result<()>;
 
     /// All containers this kubelet created on this node, running or not.
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>>;

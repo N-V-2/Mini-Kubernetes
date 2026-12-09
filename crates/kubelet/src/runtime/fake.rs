@@ -201,7 +201,7 @@ impl ContainerRuntime for FakeRuntime {
         }))
     }
 
-    async fn stop_and_remove(&self, container_id: &str, _grace_secs: u64) -> Result<()> {
+    async fn stop_and_remove(&self, container_id: &str, _grace_secs: Option<u64>) -> Result<()> {
         self.lock().containers.remove(container_id);
         Ok(())
     }
@@ -317,8 +317,8 @@ mod tests {
             Resources::new(250, 128)
         );
 
-        rt.stop_and_remove(&id, 5).await.unwrap();
-        rt.stop_and_remove(&id, 5).await.unwrap(); // already gone: still Ok
+        rt.stop_and_remove(&id, None).await.unwrap();
+        rt.stop_and_remove(&id, None).await.unwrap(); // already gone: still Ok
         assert!(rt.list_managed().await.unwrap().is_empty());
         assert_eq!(
             rt.inspect(&id).await,
